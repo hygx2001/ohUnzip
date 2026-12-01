@@ -1,6 +1,6 @@
 use super::{ProbeContext, ProbeCost, StegoCodec, StegoError, StegoMatch, StegoRestorer};
 use crate::detector::{self, ArchiveFormat, ByteSource, format_bytes};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -298,6 +298,20 @@ impl StegoRestorer for ApateRestorer {
         restore_apate_layers_to_path(src, dst, &self.mask_lens, cancel_flag, on_progress)
     }
 
+    fn restore_in_place(
+        &self,
+        path: &Path,
+        cancel_flag: &AtomicBool,
+        on_progress: &mut dyn FnMut(u8),
+    ) -> Option<Result<(), StegoError>> {
+        Some(restore_apate_layers_in_place(
+            path,
+            &self.mask_lens,
+            cancel_flag,
+            on_progress,
+        ))
+    }
+
     fn probe_split_sibling(
         &self,
         first_vol: &Path,
@@ -366,6 +380,103 @@ pub fn restore_apate_layers_to_path(
     writer
         .flush()
         .map_err(|e| StegoError::Message(format!("刷新 Apate 还原文件失败: {e}")))?;
+
+    Ok(())
+}
+
+/// Restores 1..N stacked Apate disguise layers directly in-place on `path` without creating a full-file copy.
+///
+/// For each layer (outermost to innermost), the reversed original head sits at
+/// `[cur_len - 4 - rev_head_len .. cur_len - 4)` which is strictly disjoint from the destination
+/// `[0 .. rev_head_len)` because `cur_len - 4 - rev_head_len = max(orig_len, mask_len) >= rev_head_len`.
+/// We pre-validate every layer's 4-byte trailer before writing a single byte, then stream-copy the
+/// reversed head back to offset `0` in O(1) memory and truncate to `orig_len`.
+pub fn restore_apate_layers_in_place(
+    path: &Path,
+    mask_lens: &[u64],
+    cancel_flag: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(), StegoError> {
+    if mask_lens.is_empty() {
+        return Err(StegoError::Message("无效的 Apate 层级配置".into()));
+    }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(StegoError::Cancelled);
+    }
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| {
+            StegoError::Message(format!(
+                "无法以写入方式打开 Apate 源文件（可能只读或被占用）: {e}"
+            ))
+        })?;
+
+    let file_len = file
+        .metadata()
+        .map_err(|e| StegoError::Message(format!("无法读取 Apate 文件大小: {e}")))?
+        .len();
+
+    // Pre-validate every layer's structural trailer before mutating a single byte on disk.
+    let mut layers = Vec::with_capacity(mask_lens.len());
+    let mut cur_len = file_len;
+    for &expected_mlen in mask_lens {
+        let probed = ApateView::peel_from_depth(&mut file, &layers, cur_len)
+            .ok_or_else(|| StegoError::Message("Apate 源文件结构校验失败，已中止原地还原".into()))?;
+        if probed.mask_len != expected_mlen {
+            return Err(StegoError::Message(
+                "Apate 源文件面具长度发生变化，已中止原地还原".into(),
+            ));
+        }
+        cur_len = probed.orig_len;
+        layers.push(probed);
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(StegoError::Cancelled);
+    }
+
+    let total_work: u64 = layers.iter().map(|v| v.rev_head_len).sum::<u64>().max(1);
+    let max_chunk: u64 = layers
+        .iter()
+        .map(|v| v.rev_head_len)
+        .max()
+        .unwrap_or(4096)
+        .min(4 * 1024 * 1024)
+        .max(4096);
+    let mut buf = vec![0u8; max_chunk as usize];
+    let mut done_work = 0u64;
+
+    // Once mutation begins, finish all layers without aborting mid-write so the file is never left half-written.
+    for view in &layers {
+        let mut written = 0u64;
+        while written < view.rev_head_len {
+            let chunk = ((view.rev_head_len - written) as usize).min(buf.len());
+            let phys_start = view.file_len - 4 - (written + chunk as u64);
+            file.seek(SeekFrom::Start(phys_start))
+                .map_err(|e| StegoError::Message(format!("定位 Apate 源文件尾部失败: {e}")))?;
+            file.read_exact(&mut buf[..chunk])
+                .map_err(|e| StegoError::Message(format!("读取 Apate 源文件尾部失败: {e}")))?;
+            buf[..chunk].reverse();
+            file.seek(SeekFrom::Start(written))
+                .map_err(|e| StegoError::Message(format!("定位 Apate 源文件头部失败: {e}")))?;
+            file.write_all(&buf[..chunk])
+                .map_err(|e| StegoError::Message(format!("原地写入 Apate 源文件失败: {e}")))?;
+
+            written += chunk as u64;
+            done_work += chunk as u64;
+            on_progress(((done_work.saturating_mul(100)) / total_work).min(100) as u8);
+        }
+
+        file.set_len(view.orig_len)
+            .map_err(|e| StegoError::Message(format!("截断 Apate 源文件尾部失败: {e}")))?;
+    }
+
+    file.flush()
+        .map_err(|e| StegoError::Message(format!("刷新 Apate 源文件失败: {e}")))?;
+    on_progress(100);
 
     Ok(())
 }
@@ -461,7 +572,7 @@ fn detect_apate_carrier_kind(header: &[u8], ext: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::detector::{DetectOptions, TrickKind, detect_file, detect_file_with_context};
     use std::fs;
@@ -751,6 +862,76 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let res = restore_apate_layers_to_path(&src, &dst, &[32], &cancelled, &mut |_| {});
         assert!(matches!(res, Err(StegoError::Cancelled)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_apate_restore_in_place_single_multi_and_guards() {
+        let dir = std::env::temp_dir().join("oh_unzip_apate_inplace_tests");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cancel = AtomicBool::new(false);
+
+        // Single-layer cases including multi-chunk (> 4096 bytes) mask
+        let cases: &[(usize, usize)] = &[(20_000, 32), (100, 8192), (512, 512), (50_000, 12_345)];
+        for (idx, &(orig_len, mask_len)) in cases.iter().enumerate() {
+            let orig: Vec<u8> = (0..orig_len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let mask: Vec<u8> = (0..mask_len).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+            let disguised = apate_disguise(&orig, &mask);
+
+            let path = dir.join(format!("inplace_single_{idx}.mp4"));
+            fs::write(&path, &disguised).unwrap();
+
+            let mut saw_100 = false;
+            restore_apate_layers_in_place(&path, &[mask_len as u64], &cancel, &mut |pct| {
+                if pct == 100 {
+                    saw_100 = true;
+                }
+            })
+            .expect("single-layer in-place restore should succeed");
+            assert!(saw_100);
+            assert_eq!(fs::read(&path).unwrap(), orig);
+        }
+
+        // Multi-layer stacked in-place restoration
+        let multi_cases: &[(usize, &[usize])] = &[
+            (257, &[1024, 16, 4096]),
+            (15_000, &[4, 128, 3000]),
+            (77, &[77, 158, 4]),
+        ];
+        for (idx, &(orig_len, mask_sizes)) in multi_cases.iter().enumerate() {
+            let orig: Vec<u8> = (0..orig_len).map(|i| ((i * 53 + 19) & 0xFF) as u8).collect();
+            let mut data = orig.clone();
+            for (layer_idx, &msz) in mask_sizes.iter().enumerate() {
+                let mask: Vec<u8> = (0..msz)
+                    .map(|i| ((i * (layer_idx + 11) + 5) & 0xFF) as u8)
+                    .collect();
+                data = apate_disguise(&data, &mask);
+            }
+            let outer_to_inner: Vec<u64> = mask_sizes.iter().rev().map(|&m| m as u64).collect();
+
+            let path = dir.join(format!("inplace_multi_{idx}.bin"));
+            fs::write(&path, &data).unwrap();
+            restore_apate_layers_in_place(&path, &outer_to_inner, &cancel, &mut |_| {})
+                .expect("multi-layer in-place restore should succeed");
+            assert_eq!(fs::read(&path).unwrap(), orig);
+        }
+
+        // Pre-validation guard: wrong mask_len must fail without touching file
+        let orig = vec![0x42u8; 256];
+        let disguised = apate_disguise(&orig, &[0xAA; 64]);
+        let guard_path = dir.join("guard.mp4");
+        fs::write(&guard_path, &disguised).unwrap();
+        assert!(restore_apate_layers_in_place(&guard_path, &[32], &cancel, &mut |_| {}).is_err());
+        assert_eq!(fs::read(&guard_path).unwrap(), disguised);
+
+        // Pre-cancel must leave file untouched
+        let cancelled = AtomicBool::new(true);
+        let res = restore_apate_layers_in_place(&guard_path, &[64], &cancelled, &mut |_| {});
+        assert!(matches!(res, Err(StegoError::Cancelled)));
+        assert_eq!(fs::read(&guard_path).unwrap(), disguised);
 
         let _ = fs::remove_dir_all(&dir);
     }

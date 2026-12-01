@@ -1191,7 +1191,7 @@ pub fn validate_zip_source(src: &mut dyn ByteSource, header: &[u8], is_split: bo
             && fname_len <= 1024;
     }
 
-    // Non-split ZIP: verify valid EOCD at the tail of `src`
+    // Non-split ZIP: verify valid EOCD at the tail of `src` (tolerates optional trailing padding)
     let tail_len = total_len.min(65_536 + 22) as usize;
     let tail_start = total_len - tail_len as u64;
     let mut tail = vec![0u8; tail_len];
@@ -1204,7 +1204,7 @@ pub fn validate_zip_source(src: &mut dyn ByteSource, header: &[u8], is_split: bo
         if tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06 {
             let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
             let remaining = tail_len - (i + 22);
-            if comment_len == remaining {
+            if comment_len <= remaining {
                 let cd_size = u32::from_le_bytes([
                     tail[i + 12],
                     tail[i + 13],

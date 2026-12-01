@@ -5,7 +5,7 @@ use crate::detector::{
 };
 use crate::lz4::{self, Lz4Error};
 use crate::seven_zip::new_hidden_command;
-use crate::stego::{StegoError, StegoRestorer};
+use crate::stego::{StegoError, StegoMatch, StegoRestorer, polyglot::OffsetRestorer};
 use crate::trash;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -116,12 +116,33 @@ pub fn run_extraction_job(
         Some(d) => d,
         None => match ctx.probe_unknown_with_7z(&source_path) {
             Some(d) => d,
-            None => {
-                let _ = ctx.tx.send(ExtractEvent::Failed(
-                    "未检测到压缩包特征（非压缩包，或已跳过组件/文档）".into(),
-                ));
-                return;
-            }
+            None => match ctx.probe_with_7z_parser(&source_path) {
+                Ok(Some(d)) => d,
+                Ok(None) => {
+                    let _ = ctx.tx.send(ExtractEvent::Failed(
+                        "未检测到压缩包特征（非压缩包，或已跳过组件/文档）".into(),
+                    ));
+                    return;
+                }
+                Err(ExtractError::Cancelled) => {
+                    let _ = ctx.tx.send(ExtractEvent::Cancelled);
+                    return;
+                }
+                Err(ExtractError::Fatal(msg)) => {
+                    let _ = ctx.tx.send(ExtractEvent::Failed(msg));
+                    return;
+                }
+                Err(ExtractError::NeedPassword {
+                    archive_path,
+                    message,
+                }) => {
+                    let _ = ctx.tx.send(ExtractEvent::NeedPassword {
+                        archive_path,
+                        message,
+                    });
+                    return;
+                }
+            },
         },
     };
 
@@ -256,28 +277,54 @@ impl ExtractionContext {
         let mut _split_guard: Option<TempDirGuard> = None;
 
         let (actual_archive, force_type) = if let Some(ref stego) = detected.stego {
+            let use_in_place =
+                self.config.experimental_apate_in_place && stego.tool_id() == "apate";
             if detected.is_split {
-                let (guard, first_clean, restored_count, total_count) = self
+                let (guard, first_clean, restored_count, total_count, did_in_place) = self
                     .stage_stego_split_volumes(
                         archive_path,
                         detected,
                         stego.as_ref(),
                         target_dir,
                         depth,
+                        use_in_place,
                     )?;
-                self.log(format!(
-                    "[第{}层] 已还原 {}/{} 个隐写分卷 ({}) → {}",
-                    depth + 1,
-                    restored_count,
-                    total_count,
-                    stego.tool_id(),
-                    first_clean
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                ));
+                if did_in_place {
+                    self.log(format!(
+                        "[第{}层] 已原地还原 {}/{} 个 Apate 隐写分卷（硬链接，无副本拷贝）→ {}",
+                        depth + 1,
+                        restored_count,
+                        total_count,
+                        first_clean
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                    ));
+                } else {
+                    self.log(format!(
+                        "[第{}层] 已还原 {}/{} 个隐写分卷 ({}) → {}",
+                        depth + 1,
+                        restored_count,
+                        total_count,
+                        stego.tool_id(),
+                        first_clean
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                    ));
+                }
                 _split_guard = Some(guard);
                 (first_clean, None)
+            } else if use_in_place
+                && self
+                    .try_restore_stego_in_place(archive_path, stego.as_ref(), detected.format, depth)?
+            {
+                self.log(format!(
+                    "[第{}层] 已原地还原 Apate 源文件（直接操作文件本体，无副本拷贝）",
+                    depth + 1
+                ));
+                let ftype = resolve_seven_zip_type(archive_path, detected.format);
+                (archive_path.to_path_buf(), ftype)
             } else {
                 let restored = self.restore_stego_to_temp(
                     archive_path,
@@ -866,6 +913,137 @@ impl ExtractionContext {
         None
     }
 
+    /// Experimental: falls back to 7-Zip's `#` Parser mode (`-t#:a`, `-t#`, or `-t#:e`) to locate
+    /// embedded archive segments inside arbitrary polyglot / padded files, respecting cancellation.
+    fn probe_with_7z_parser(&self, path: &Path) -> Result<Option<DetectedArchive>, ExtractError> {
+        let mode = self.config.experimental_parser_mode;
+        let Some(type_arg) = mode.seven_zip_type_arg() else {
+            return Ok(None);
+        };
+        if self.is_cancelled() {
+            return Err(ExtractError::Cancelled);
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if self.config.skip_office_zip && detector::is_protected_component_ext(&ext) {
+            return Ok(None);
+        }
+
+        let file_len = match fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() >= 32 => m.len(),
+            _ => return Ok(None),
+        };
+
+        let tag = mode.short_tag();
+        self.stage(format!("正在使用 {tag} 解析器模式扫描..."));
+
+        let mut cmd = new_hidden_command(&self.seven_zip);
+        cmd.arg("l")
+            .arg("-slt")
+            .arg(type_arg)
+            .arg("-y")
+            .arg("-sccUTF-8")
+            .arg("-p-")
+            .arg("--")
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let out_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let status = loop {
+            if self.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(ExtractError::Cancelled);
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => std::thread::sleep(Duration::from_millis(60)),
+                Err(_) => return Ok(None),
+            }
+        };
+
+        let stdout_bytes = out_handle.join().unwrap_or_default();
+        let _ = err_handle.join();
+        if !status.success() {
+            return Ok(None);
+        }
+
+        let slt = String::from_utf8_lossy(&stdout_bytes);
+        let Some((fmt, offset, size)) = parse_7z_parser_slt_best_segment(&slt, file_len) else {
+            return Ok(None);
+        };
+
+        self.log(format!(
+            "[{tag} 解析器模式] 扫描命中 {} 分段（偏移 {}, 大小 {}）",
+            fmt.display_name(),
+            detector::format_bytes(offset),
+            detector::format_bytes(size)
+        ));
+
+        if offset == 0 && size == file_len {
+            let trick = if fmt.known_extensions().contains(&ext.as_str()) {
+                TrickKind::Normal
+            } else {
+                TrickKind::DisguisedExtension { original_ext: ext }
+            };
+            return Ok(Some(DetectedArchive {
+                format: fmt,
+                trick,
+                is_split: false,
+                disguised_split: None,
+                stego: None,
+            }));
+        }
+
+        Ok(Some(DetectedArchive::from_stego_match(StegoMatch {
+            format: fmt,
+            is_split: false,
+            disguised_split: None,
+            restorer: Arc::new(OffsetRestorer {
+                carrier: format!("7z{tag}解析"),
+                offset,
+                length: Some(size),
+            }),
+        })))
+    }
+
+    fn remaining_extract_budget(&self) -> u64 {
+        let max_bytes = self.config.max_total_extract_mb.saturating_mul(1024 * 1024);
+        if max_bytes == 0 {
+            0
+        } else {
+            max_bytes.saturating_sub(self.total_extracted_bytes).max(1)
+        }
+    }
+
     fn probe_archive_encryption(
         &self,
         archive: &Path,
@@ -1213,8 +1391,7 @@ impl ExtractionContext {
             format!("{orig_name}.out")
         };
         let dst = staging_dir.join(inner_name);
-        let max_bytes = self.config.max_total_extract_mb.saturating_mul(1024 * 1024);
-        let budget = max_bytes.saturating_sub(self.total_extracted_bytes);
+        let budget = self.remaining_extract_budget();
         lz4::decompress_file(actual_archive, &dst, budget, &self.cancel_flag)
             .map_err(map_lz4_error)?;
         Ok(String::new())
@@ -1320,8 +1497,7 @@ impl ExtractionContext {
 
             match outer_fmt {
                 ArchiveFormat::Lz4 => {
-                    let max_bytes = self.config.max_total_extract_mb.saturating_mul(1024 * 1024);
-                    let budget = max_bytes.saturating_sub(self.total_extracted_bytes);
+                    let budget = self.remaining_extract_budget();
                     lz4::decompress_file(&cur_src, &layer_out, budget, &self.cancel_flag)
                         .map_err(map_lz4_error)?;
                 }
@@ -1405,6 +1581,34 @@ impl ExtractionContext {
         Ok(())
     }
 
+    /// Attempts to restore a single stego file directly in-place on `src` without copying.
+    /// Returns `Ok(true)` if restored in-place, `Ok(false)` if the codec doesn't support in-place mode.
+    fn try_restore_stego_in_place(
+        &self,
+        src: &Path,
+        restorer: &dyn StegoRestorer,
+        fmt: ArchiveFormat,
+        depth: usize,
+    ) -> Result<bool, ExtractError> {
+        let base_label = format!("正在原地还原 {} 隐写 ({})", restorer.tool_id(), fmt.display_name());
+        self.stage(format!("[第{}层] {base_label}...", depth + 1));
+
+        let mut last_pct = 0u8;
+        match restorer.restore_in_place(src, &self.cancel_flag, &mut |pct| {
+            if pct >= last_pct.saturating_add(5) || pct == 100 {
+                last_pct = pct;
+                let _ = self.tx.send(ExtractEvent::Stage(format!(
+                    "[第{}层] {base_label} ({pct}%)...",
+                    depth + 1
+                )));
+            }
+        }) {
+            Some(Ok(())) => Ok(true),
+            Some(Err(err)) => Err(map_stego_error(err)),
+            None => Ok(false),
+        }
+    }
+
     /// Restores a single stego/polyglot file to a temporary file without modifying the original.
     fn restore_stego_to_temp(
         &self,
@@ -1455,6 +1659,9 @@ impl ExtractionContext {
     }
 
     /// Restores all sibling volumes of a stego-disguised split archive into a temporary directory.
+    /// When `use_in_place` is true, Apate volumes are restored directly in-place and hard-linked
+    /// with clean volume names into `stage_dir` (zero full-file copy).
+    #[allow(clippy::too_many_arguments)]
     fn stage_stego_split_volumes(
         &self,
         first_vol: &Path,
@@ -1462,7 +1669,8 @@ impl ExtractionContext {
         first_restorer: &dyn StegoRestorer,
         target_dir: &Path,
         depth: usize,
-    ) -> Result<(TempDirGuard, PathBuf, usize, usize), ExtractError> {
+        use_in_place: bool,
+    ) -> Result<(TempDirGuard, PathBuf, usize, usize, bool), ExtractError> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1473,12 +1681,22 @@ impl ExtractionContext {
             std::process::id(),
             ts
         );
-        let stage_dir = target_dir
-            .parent()
-            .or_else(|| first_vol.parent())
-            .filter(|p| fs::create_dir_all(p).is_ok())
-            .map(|p| p.join(&dir_name))
-            .unwrap_or_else(|| std::env::temp_dir().join(&dir_name));
+        // For in-place restoration, prefer `first_vol.parent()` so hard-links stay on the same drive.
+        let stage_dir = if use_in_place {
+            first_vol
+                .parent()
+                .or_else(|| target_dir.parent())
+                .filter(|p| fs::create_dir_all(p).is_ok())
+                .map(|p| p.join(&dir_name))
+                .unwrap_or_else(|| std::env::temp_dir().join(&dir_name))
+        } else {
+            target_dir
+                .parent()
+                .or_else(|| first_vol.parent())
+                .filter(|p| fs::create_dir_all(p).is_ok())
+                .map(|p| p.join(&dir_name))
+                .unwrap_or_else(|| std::env::temp_dir().join(&dir_name))
+        };
 
         fs::create_dir_all(&stage_dir)
             .map_err(|e| ExtractError::Fatal(format!("无法创建隐写分卷临时目录: {e}")))?;
@@ -1488,6 +1706,80 @@ impl ExtractionContext {
         let total = siblings.len();
         let mut restored_count = 0usize;
         let mut first_clean_path: Option<PathBuf> = None;
+
+        if use_in_place {
+            // Probe ALL siblings BEFORE mutating `first_vol` in-place so sibling mask comparison
+            // can still inspect `first_vol`'s original mask header!
+            let mut planned: Vec<(PathBuf, String, bool, Option<Box<dyn StegoRestorer>>)> =
+                Vec::with_capacity(total);
+            for (src_path, clean_name) in siblings {
+                let is_first = src_path == first_vol;
+                let sib_restorer = if is_first {
+                    None
+                } else {
+                    first_restorer.probe_split_sibling(first_vol, &src_path)
+                };
+                planned.push((src_path, clean_name, is_first, sib_restorer));
+            }
+
+            for (idx, (src_path, clean_name, is_first, sib_restorer)) in
+                planned.into_iter().enumerate()
+            {
+                if self.is_cancelled() {
+                    return Err(ExtractError::Cancelled);
+                }
+                let dst = stage_dir.join(&clean_name);
+                if is_first {
+                    first_clean_path = Some(dst.clone());
+                    self.stage(format!(
+                        "[第{}层] 正在原地还原隐写分卷 ({}/{})...",
+                        depth + 1,
+                        idx + 1,
+                        total
+                    ));
+                    match first_restorer.restore_in_place(&src_path, &self.cancel_flag, &mut |_| {})
+                    {
+                        Some(res) => res.map_err(map_stego_error)?,
+                        None => {
+                            first_restorer
+                                .restore_to(&src_path, &dst, &self.cancel_flag, &mut |_| {})
+                                .map_err(map_stego_error)?;
+                            restored_count += 1;
+                            continue;
+                        }
+                    }
+                    restored_count += 1;
+                } else if let Some(restorer) = sib_restorer {
+                    self.stage(format!(
+                        "[第{}层] 正在原地还原隐写分卷 ({}/{})...",
+                        depth + 1,
+                        idx + 1,
+                        total
+                    ));
+                    match restorer.restore_in_place(&src_path, &self.cancel_flag, &mut |_| {}) {
+                        Some(res) => res.map_err(map_stego_error)?,
+                        None => {
+                            restorer
+                                .restore_to(&src_path, &dst, &self.cancel_flag, &mut |_| {})
+                                .map_err(map_stego_error)?;
+                            restored_count += 1;
+                            continue;
+                        }
+                    }
+                    restored_count += 1;
+                }
+
+                if fs::hard_link(&src_path, &dst).is_err() {
+                    fs::copy(&src_path, &dst).map_err(|e| {
+                        ExtractError::Fatal(format!("无法准备分卷文件 {clean_name}: {e}"))
+                    })?;
+                }
+            }
+
+            let first_clean = first_clean_path
+                .ok_or_else(|| ExtractError::Fatal("未能还原首卷隐写分卷文件".into()))?;
+            return Ok((guard, first_clean, restored_count, total, true));
+        }
 
         for (idx, (src_path, clean_name)) in siblings.into_iter().enumerate() {
             if self.is_cancelled() {
@@ -1529,7 +1821,7 @@ impl ExtractionContext {
 
         let first_clean = first_clean_path
             .ok_or_else(|| ExtractError::Fatal("未能还原首卷隐写分卷文件".into()))?;
-        Ok((guard, first_clean, restored_count, total))
+        Ok((guard, first_clean, restored_count, total, false))
     }
 }
 
@@ -1586,6 +1878,131 @@ enum SevenZRunError {
     Cancelled,
     WrongPassword,
     Other(String),
+}
+
+/// Parses `7z l -slt` output from `-t#:a` / `-t#` / `-t#:e` and picks the highest-confidence
+/// embedded archive segment `(format, offset, size)`.
+/// Supports BOTH `Type = #` multi-segment listings AND direct archive headers (e.g. from `-t#:a`
+/// when 7-Zip opens a single embedded archive directly with `Type = zip`, `Offset = ...`,
+/// `Physical Size = ...`). Filters out raw gaps, PE/ELF containers, and tiny stream false hits.
+fn parse_7z_parser_slt_best_segment(slt_output: &str, file_len: u64) -> Option<(ArchiveFormat, u64, u64)> {
+    let mut in_header = false;
+    let mut in_entries = false;
+
+    let mut header_type: Option<String> = None;
+    let mut header_offset: u64 = 0;
+    let mut header_physical_size: Option<u64> = None;
+
+    let mut cur_type: Option<String> = None;
+    let mut cur_offset: Option<u64> = None;
+    let mut cur_size: Option<u64> = None;
+
+    // Best candidate: (priority_tier, size, format, offset)
+    let mut best: Option<(u8, u64, ArchiveFormat, u64)> = None;
+
+    let mut flush = |cur_type: &mut Option<String>,
+                     cur_offset: &mut Option<u64>,
+                     cur_size: &mut Option<u64>| {
+        if let (Some(ty), Some(off), Some(sz)) = (cur_type.take(), cur_offset.take(), cur_size.take())
+        {
+            if let Some(fmt) = ArchiveFormat::from_7z_type_name(&ty) {
+                let min_size = match fmt {
+                    ArchiveFormat::Gzip | ArchiveFormat::Bzip2 => 256,
+                    _ => 32,
+                };
+                if fmt.allow_disguised_detection()
+                    && sz >= min_size
+                    && off.checked_add(sz).is_some_and(|end| end <= file_len)
+                {
+                    let tier = match fmt {
+                        ArchiveFormat::SevenZ | ArchiveFormat::Rar | ArchiveFormat::Zip => 2,
+                        _ => 1,
+                    };
+                    let replace = match best {
+                        None => true,
+                        Some((best_tier, best_sz, _, _)) => {
+                            (tier, sz) > (best_tier, best_sz)
+                        }
+                    };
+                    if replace {
+                        best = Some((tier, sz, fmt, off));
+                    }
+                }
+            }
+        }
+    };
+
+    for line in slt_output.lines() {
+        let trimmed = line.trim();
+        if !in_entries && trimmed == "--" {
+            in_header = true;
+            continue;
+        }
+        if trimmed == "----------" {
+            in_header = false;
+            in_entries = true;
+            continue;
+        }
+        if in_header {
+            if let Some(val) = trimmed.strip_prefix("Type = ") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    header_type = Some(v.to_string());
+                }
+            } else if let Some(val) = trimmed.strip_prefix("Offset = ") {
+                if let Ok(off) = val.trim().parse::<u64>() {
+                    header_offset = off;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("Physical Size = ") {
+                header_physical_size = val.trim().parse::<u64>().ok();
+            }
+            continue;
+        }
+        if !in_entries {
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(&mut cur_type, &mut cur_offset, &mut cur_size);
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("Type = ") {
+            let v = val.trim();
+            if !v.is_empty() {
+                cur_type = Some(v.to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("Offset = ") {
+            cur_offset = val.trim().parse::<u64>().ok();
+        } else if let Some(val) = trimmed.strip_prefix("Size = ") {
+            cur_size = val.trim().parse::<u64>().ok();
+        }
+    }
+    flush(&mut cur_type, &mut cur_offset, &mut cur_size);
+
+    if let Some((_, sz, fmt, off)) = best {
+        return Some((fmt, off, sz));
+    }
+
+    // Handle direct archive header output (e.g. `-t#:a` opening a single embedded archive directly)
+    if let Some(ref ty) = header_type {
+        if ty != "#" {
+            if let Some(fmt) = ArchiveFormat::from_7z_type_name(ty) {
+                let min_size = match fmt {
+                    ArchiveFormat::Gzip | ArchiveFormat::Bzip2 => 256,
+                    _ => 32,
+                };
+                let sz = header_physical_size
+                    .unwrap_or_else(|| file_len.saturating_sub(header_offset));
+                if fmt.allow_disguised_detection()
+                    && sz >= min_size
+                    && header_offset.checked_add(sz).is_some_and(|end| end <= file_len)
+                {
+                    return Some((fmt, header_offset, sz));
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn extract_comment_hints_from_slt(slt_output: &str) -> Vec<String> {
@@ -2623,6 +3040,230 @@ mod tests {
         }
         let bad_msg = bad_err.expect("unsupported outer wrapper must return explicit Fatal error");
         assert!(bad_msg.contains("不受支持"), "unexpected error: {bad_msg}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_7z_parser_slt_best_segment() {
+        let slt = "\
+--
+Path = video.mp4
+Type = #
+
+----------
+Path = 1
+Size = 785742394
+Type = 
+Offset = 0
+
+Path = 2.gz
+Size = 64
+Type = gzip
+Offset = 1000
+
+Path = 3.zip
+Size = 950169664
+Type = zip
+Offset = 785742394
+
+Path = 4
+Size = 17426
+Type = 
+Offset = 1735912058
+";
+        let res = parse_7z_parser_slt_best_segment(slt, 1_735_929_484);
+        assert_eq!(res, Some((ArchiveFormat::Zip, 785_742_394, 950_169_664)));
+
+        // Non-archive containers like PE/ELF should be ignored
+        let slt_pe = "\
+----------
+Path = 1.pe
+Size = 4096
+Type = PE
+Offset = 0
+";
+        assert_eq!(parse_7z_parser_slt_best_segment(slt_pe, 4096), None);
+
+        // Direct archive header output from `-t#:a` (single embedded archive with Offset & Physical Size)
+        let slt_auto = "\
+--
+Path = test.mp4
+Type = zip
+WARNINGS:
+There are data after the end of archive
+Offset = 4112
+Physical Size = 160
+Tail Size = 1024
+
+----------
+Path = hello.txt
+Size = 8
+";
+        assert_eq!(
+            parse_7z_parser_slt_best_segment(slt_auto, 5296),
+            Some((ArchiveFormat::Zip, 4112, 160))
+        );
+    }
+
+    #[test]
+    fn test_experimental_parser_mode_and_apate_in_place_e2e() {
+        let Some(sz) = crate::seven_zip::detect_seven_zip("") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join("oh_unzip_experimental_e2e");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_txt = dir.join("payload.txt");
+        let payload_text = b"experimental-mode-verified!";
+        fs::write(&src_txt, payload_text).unwrap();
+
+        // 1. Create a 7z archive, disguise with Apate MP4 mask, and extract with `experimental_apate_in_place = true`
+        let orig_7z = dir.join("orig.7z");
+        let st = crate::seven_zip::new_hidden_command(&sz.path)
+            .args(["a", "-t7z", "-y"])
+            .arg(&orig_7z)
+            .arg(&src_txt)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let orig_7z_bytes = fs::read(&orig_7z).unwrap();
+
+        let mut mp4_mask = vec![0u8; 4096];
+        mp4_mask[..12].copy_from_slice(&[
+            0x00, 0x00, 0x00, 0x20, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm',
+        ]);
+        let apate_bytes = crate::stego::apate::tests::apate_disguise(&orig_7z_bytes, &mp4_mask);
+        let apate_mp4 = dir.join("apate_inplace.mp4");
+        fs::write(&apate_mp4, &apate_bytes).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.experimental_apate_in_place = true;
+        let (tx, rx) = mpsc::channel();
+        run_extraction_job(
+            apate_mp4.clone(),
+            sz.path.clone(),
+            cfg,
+            None,
+            OutputTarget::SameDir,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        );
+        let mut out_dir = None;
+        let mut fail = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                ExtractEvent::Completed { output_dir, .. } => out_dir = Some(output_dir),
+                ExtractEvent::Failed(m) => fail = Some(m),
+                _ => {}
+            }
+        }
+        let out_dir = out_dir.unwrap_or_else(|| panic!("apate in-place failed: {fail:?}"));
+        assert_eq!(fs::read(out_dir.join("payload.txt")).unwrap(), payload_text);
+        // Source file itself MUST have been restored in-place to exact `orig_7z_bytes`!
+        assert_eq!(fs::read(&apate_mp4).unwrap(), orig_7z_bytes);
+
+        // 2. Test `# 解析器模式` (`Auto`, `Standard`, `Exhaustive`) with `detect_polyglot = false`
+        //    on a padded polyglot (MP4 prefix + 7z + trailing garbage)
+        let mut poly_bytes = mp4_mask.clone();
+        poly_bytes.extend_from_slice(&orig_7z_bytes);
+        poly_bytes.extend_from_slice(&[0x99u8; 2048]);
+        let poly_mp4 = dir.join("parser_only.mp4");
+        fs::write(&poly_mp4, &poly_bytes).unwrap();
+
+        for mode in [
+            crate::config::ParserFallbackMode::Auto,
+            crate::config::ParserFallbackMode::Standard,
+            crate::config::ParserFallbackMode::Exhaustive,
+        ] {
+            let mut cfg_parser = AppConfig::default();
+            cfg_parser.detect_polyglot = false;
+            cfg_parser.experimental_parser_mode = mode;
+            let (tx2, rx2) = mpsc::channel();
+            run_extraction_job(
+                poly_mp4.clone(),
+                sz.path.clone(),
+                cfg_parser,
+                None,
+                OutputTarget::SameDir,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                tx2,
+            );
+            let mut out_dir2 = None;
+            let mut fail2 = None;
+            while let Ok(ev) = rx2.try_recv() {
+                match ev {
+                    ExtractEvent::Completed { output_dir, .. } => out_dir2 = Some(output_dir),
+                    ExtractEvent::Failed(m) => fail2 = Some(m),
+                    _ => {}
+                }
+            }
+            let out_dir2 =
+                out_dir2.unwrap_or_else(|| panic!("parser mode {mode:?} failed: {fail2:?}"));
+            assert_eq!(fs::read(out_dir2.join("payload.txt")).unwrap(), payload_text);
+            // Carrier file MUST remain untouched
+            assert_eq!(fs::read(&poly_mp4).unwrap(), poly_bytes);
+        }
+
+        // 3. Test Apate in-place split volumes (`sp.7z.001.mp4`, `.002.mp4`, `.003.mp4`)
+        let split_dir = dir.join("apate_inplace_splits");
+        fs::create_dir_all(&split_dir).unwrap();
+        let big_payload: Vec<u8> = (0..12_000).map(|i| ((i * 29 + 11) & 0xFF) as u8).collect();
+        let big_file = split_dir.join("big.bin");
+        fs::write(&big_file, &big_payload).unwrap();
+        let split_base = split_dir.join("sp.7z");
+        let st_sp = crate::seven_zip::new_hidden_command(&sz.path)
+            .args(["a", "-t7z", "-mx=0", "-v4096b", "-y"])
+            .arg(&split_base)
+            .arg(&big_file)
+            .status()
+            .unwrap();
+        assert!(st_sp.success());
+        let _ = fs::remove_file(&big_file);
+
+        let mut orig_vols = Vec::new();
+        let mut disguised_vols = Vec::new();
+        for idx in 1..=3 {
+            let plain = split_dir.join(format!("sp.7z.{idx:03}"));
+            let raw = fs::read(&plain).unwrap();
+            let _ = fs::remove_file(&plain);
+            let dis = split_dir.join(format!("sp.7z.{idx:03}.mp4"));
+            fs::write(&dis, crate::stego::apate::tests::apate_disguise(&raw, &mp4_mask)).unwrap();
+            orig_vols.push(raw);
+            disguised_vols.push(dis);
+        }
+
+        let mut cfg_sp = AppConfig::default();
+        cfg_sp.experimental_apate_in_place = true;
+        let (tx3, rx3) = mpsc::channel();
+        run_extraction_job(
+            disguised_vols[0].clone(),
+            sz.path.clone(),
+            cfg_sp,
+            None,
+            OutputTarget::SameDir,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            tx3,
+        );
+        let mut out_dir3 = None;
+        let mut fail3 = None;
+        while let Ok(ev) = rx3.try_recv() {
+            match ev {
+                ExtractEvent::Completed { output_dir, .. } => out_dir3 = Some(output_dir),
+                ExtractEvent::Failed(m) => fail3 = Some(m),
+                _ => {}
+            }
+        }
+        let out_dir3 = out_dir3.unwrap_or_else(|| panic!("apate in-place split failed: {fail3:?}"));
+        assert_eq!(fs::read(out_dir3.join("big.bin")).unwrap(), big_payload);
+        // Every split volume MUST have been restored in-place to its exact original bytes!
+        for (vol_path, orig_bytes) in disguised_vols.iter().zip(orig_vols.iter()) {
+            assert_eq!(&fs::read(vol_path).unwrap(), orig_bytes);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

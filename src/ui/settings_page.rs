@@ -1,14 +1,16 @@
 use super::OhUnzipApp;
-use crate::config::{AppConfig, OutputMode};
+use crate::config::{AppConfig, OutputMode, ParserFallbackMode};
 use crate::context_menu;
 use crate::seven_zip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
     input::Input,
+    popover::Popover,
     scroll::ScrollableElement as _,
     switch::Switch,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -78,6 +80,34 @@ impl OhUnzipApp {
         match &self.seven_zip {
             Some(info) => self.set_toast(format!("已连接 {}", info.version), false, cx),
             None => self.set_toast("无效的 7z 路径", true, cx),
+        }
+    }
+
+    pub(super) fn apply_bomb_limit_input(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match parse_bomb_limit_gb(raw) {
+            Some(mb) => {
+                self.config.max_total_extract_mb = mb;
+                self.save_config();
+                let formatted = format_bomb_limit_gb(mb);
+                self.max_bomb_gb_input
+                    .update(cx, |s, cx| s.set_value(formatted.clone(), window, cx));
+                if mb == 0 {
+                    self.set_toast("防炸弹上限: 不限", false, cx);
+                } else {
+                    self.set_toast(format!("防炸弹上限: {formatted} GB"), false, cx);
+                }
+            }
+            None => {
+                let fallback = format_bomb_limit_gb(self.config.max_total_extract_mb);
+                self.max_bomb_gb_input
+                    .update(cx, |s, cx| s.set_value(fallback, window, cx));
+                self.set_toast("请输入有效数字（GB，0 表示不限）", true, cx);
+            }
         }
     }
 
@@ -361,7 +391,65 @@ impl OhUnzipApp {
                                             })),
                                     ),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().text_color(theme.foreground).child("防炸弹上限"))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .w(px(68.))
+                                            .child(Input::new(&self.max_bomb_gb_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if self.config.max_total_extract_mb == 0 {
+                                                "不限"
+                                            } else {
+                                                "GB"
+                                            }),
+                                    ),
+                            ),
                     ),
+            )
+            // Experimental toggles
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("实验性"),
+                    )
+                    .child(self.render_parser_mode_row(cx))
+                    .child(self.toggle_row(
+                        "opt-exp-apate-inplace",
+                        "Apate源文件操作",
+                        self.config.experimental_apate_in_place,
+                        cx.listener(|this, v: &bool, _, cx| {
+                            this.config.experimental_apate_in_place = *v;
+                            this.save_config();
+                            if *v {
+                                this.set_toast("已开启：Apate 隐写将直接改写源文件本体", false, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }),
+                        cx,
+                    )),
             )
             .when(AppConfig::is_portable_mode(), |el| {
                 el.child(
@@ -374,6 +462,146 @@ impl OhUnzipApp {
                         )),
                 )
             })
+    }
+
+    fn render_parser_mode_row(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let active_mode = self.config.experimental_parser_mode;
+        let app_weak = cx.entity().downgrade();
+
+        let label_with_tooltip = h_flex()
+            .id("opt-parser-mode-tip")
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .child("回退解析器模式"),
+            )
+            .child(
+                Icon::new(IconName::Info)
+                    .size(px(13.))
+                    .text_color(theme.muted_foreground),
+            )
+            .tooltip(|window, cx| {
+                Tooltip::element(|_, cx| {
+                    let t = cx.theme();
+                    v_flex()
+                        .w(px(280.))
+                        .gap_1()
+                        .py_1()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(t.popover_foreground)
+                                .child("快速识别失败后，回退 7-Zip 字节流解析器识别："),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• 关闭：仅使用内置快速识别与常规 7z 探测"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• #:a 自动混合：未知后缀自动切入解析器，速度与兼容均衡"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• # 标准：按标准签名切分字节流，适合图种/视频种/自解压"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• #:e 穷举：逐字节检查归档起点，最彻底但大文件较慢"),
+                        )
+                })
+                .build(window, cx)
+            });
+
+        let dropdown = Popover::new("parser-mode-pop")
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new("parser-mode-trigger")
+                    .xsmall()
+                    .secondary()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_xs().child(active_mode.label()))
+                            .child(Icon::new(IconName::ChevronDown).size(px(12.))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let t = cx.theme();
+                let pop = cx.entity();
+
+                v_flex().w(px(140.)).gap_0p5().children(
+                    ParserFallbackMode::ALL.into_iter().map(|mode| {
+                        let is_active = mode == active_mode;
+                        let weak = app_weak.clone();
+                        let pop_c = pop.clone();
+
+                        h_flex()
+                            .id(SharedString::from(format!("parser-mode-{mode:?}")))
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .bg(if is_active {
+                                t.secondary.opacity(0.75)
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(|s| s.bg(t.secondary.opacity(0.6)))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |app, cx| {
+                                    app.config.experimental_parser_mode = mode;
+                                    app.save_config();
+                                    if mode == ParserFallbackMode::Off {
+                                        cx.notify();
+                                    } else {
+                                        app.set_toast(
+                                            format!("回退解析器模式: {}", mode.label()),
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                pop_c.update(cx, |st, cx| st.dismiss(window, cx));
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.foreground)
+                                    .child(mode.label()),
+                            )
+                            .when(is_active, |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(13.))
+                                        .text_color(t.primary),
+                                )
+                            })
+                    }),
+                )
+            });
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(label_with_tooltip)
+            .child(dropdown)
     }
 
     fn toggle_row(
@@ -391,5 +619,51 @@ impl OhUnzipApp {
             .justify_between()
             .child(div().text_sm().text_color(theme.foreground).child(title))
             .child(Switch::new(id).checked(checked).on_change(on_change))
+    }
+}
+
+pub(super) fn format_bomb_limit_gb(mb: u64) -> String {
+    if mb == 0 {
+        "0".to_string()
+    } else if mb.is_multiple_of(1024) {
+        format!("{}", mb / 1024)
+    } else {
+        format!("{:.1}", mb as f64 / 1024.0)
+    }
+}
+
+pub(super) fn parse_bomb_limit_gb(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let gb: f64 = trimmed.parse().ok()?;
+    if !gb.is_finite() || gb < 0.0 {
+        return None;
+    }
+    if gb == 0.0 {
+        return Some(0);
+    }
+    let clamped_gb = gb.min(1_048_576.0);
+    Some(((clamped_gb * 1024.0).round() as u64).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_bomb_limit_gb, parse_bomb_limit_gb};
+
+    #[test]
+    fn test_bomb_limit_gb_formatting_and_parsing() {
+        assert_eq!(format_bomb_limit_gb(0), "0");
+        assert_eq!(format_bomb_limit_gb(20_480), "20");
+        assert_eq!(format_bomb_limit_gb(512), "0.5");
+
+        assert_eq!(parse_bomb_limit_gb(""), Some(0));
+        assert_eq!(parse_bomb_limit_gb("0"), Some(0));
+        assert_eq!(parse_bomb_limit_gb("20"), Some(20_480));
+        assert_eq!(parse_bomb_limit_gb("0.5"), Some(512));
+        assert_eq!(parse_bomb_limit_gb("100"), Some(102_400));
+        assert_eq!(parse_bomb_limit_gb("-5"), None);
+        assert_eq!(parse_bomb_limit_gb("abc"), None);
     }
 }

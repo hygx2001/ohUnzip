@@ -15,6 +15,8 @@ pub struct PolyglotCodec;
 pub struct OffsetRestorer {
     pub carrier: String,
     pub offset: u64,
+    /// Optional exact payload byte length (trims any trailing anti-censor/padding bytes after the archive).
+    pub length: Option<u64>,
 }
 
 impl StegoCodec for PolyglotCodec {
@@ -32,13 +34,17 @@ impl StegoCodec for PolyglotCodec {
             return None;
         }
 
-        let (fmt, offset) = scan_embedded_archive(ctx.file, ctx.file_len)?;
+        let (fmt, offset, length) = scan_embedded_archive(ctx.file, ctx.file_len)?;
         let carrier = detect_carrier_kind(ctx.header, ctx.ext);
         Some(StegoMatch {
             format: fmt,
             is_split: false,
             disguised_split: None,
-            restorer: Arc::new(OffsetRestorer { carrier, offset }),
+            restorer: Arc::new(OffsetRestorer {
+                carrier,
+                offset,
+                length,
+            }),
         })
     }
 }
@@ -85,7 +91,11 @@ impl StegoRestorer for OffsetRestorer {
         if self.offset >= file_len {
             return Err(StegoError::Message("无效的隐写偏移位置".into()));
         }
-        let payload_len = file_len - self.offset;
+        let max_avail = file_len - self.offset;
+        let payload_len = self.length.map_or(max_avail, |l| l.min(max_avail));
+        if payload_len == 0 {
+            return Err(StegoError::Message("无效的隐写载荷长度".into()));
+        }
 
         reader
             .seek(SeekFrom::Start(self.offset))
@@ -96,12 +106,13 @@ impl StegoRestorer for OffsetRestorer {
         let buf_size = (payload_len.min(4 * 1024 * 1024) as usize).max(4096);
         let mut buf = vec![0u8; buf_size];
         let mut copied = 0u64;
-        loop {
+        while copied < payload_len {
             if cancel_flag.load(Ordering::Relaxed) {
                 return Err(StegoError::Cancelled);
             }
+            let want = ((payload_len - copied) as usize).min(buf.len());
             let n = reader
-                .read(&mut buf)
+                .read(&mut buf[..want])
                 .map_err(|e| StegoError::Message(format!("读取源文件失败: {e}")))?;
             if n == 0 {
                 break;
@@ -167,23 +178,27 @@ fn detect_carrier_kind(header: &[u8], ext: &str) -> String {
 }
 
 /// Scans a non-archive carrier file for an embedded/appended ZIP, 7z, or RAR archive.
-fn scan_embedded_archive(file: &mut File, file_len: u64) -> Option<(ArchiveFormat, u64)> {
-    if let Some(zip_offset) = find_embedded_zip_eocd(file, file_len) {
-        return Some((ArchiveFormat::Zip, zip_offset));
+/// Returns `(format, start_offset, optional_exact_length)`.
+fn scan_embedded_archive(file: &mut File, file_len: u64) -> Option<(ArchiveFormat, u64, Option<u64>)> {
+    if let Some((zip_offset, zip_len)) = find_embedded_zip_eocd(file, file_len) {
+        return Some((ArchiveFormat::Zip, zip_offset, Some(zip_len)));
     }
 
     if let Some((fmt, offset)) = scan_embedded_7z_or_rar(file, file_len) {
-        return Some((fmt, offset));
+        return Some((fmt, offset, None));
     }
 
     None
 }
 
-fn find_embedded_zip_eocd(file: &mut File, file_len: u64) -> Option<u64> {
+fn find_embedded_zip_eocd(file: &mut File, file_len: u64) -> Option<(u64, u64)> {
     if file_len < 22 {
         return None;
     }
-    let tail_len = file_len.min(65_536 + 22) as usize;
+    // Search up to ~1 MB from the tail so ZIP polyglots followed by anti-censor padding
+    // (e.g. random bytes + trailing MP4 `mdat` atom) are still found in O(1).
+    const MAX_TAIL_SCAN: u64 = 1024 * 1024 + 65_536 + 22;
+    let tail_len = file_len.min(MAX_TAIL_SCAN) as usize;
     let tail_start = file_len - tail_len as u64;
     let mut tail = vec![0u8; tail_len];
     file.seek(SeekFrom::Start(tail_start)).ok()?;
@@ -194,7 +209,7 @@ fn find_embedded_zip_eocd(file: &mut File, file_len: u64) -> Option<u64> {
         if tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06 {
             let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
             let remaining = tail_len - (i + 22);
-            if comment_len == remaining {
+            if comment_len <= remaining {
                 let cd_size = u32::from_le_bytes([
                     tail[i + 12],
                     tail[i + 13],
@@ -208,14 +223,16 @@ fn find_embedded_zip_eocd(file: &mut File, file_len: u64) -> Option<u64> {
                     tail[i + 19],
                 ]) as u64;
                 let eocd_abs = tail_start + i as u64;
+                let zip_end = eocd_abs + 22 + comment_len as u64;
 
                 if let Some(cd_abs) = eocd_abs.checked_sub(cd_size) {
                     if let Some(zip_start) = cd_abs.checked_sub(cd_offset) {
                         if zip_start > 0
+                            && zip_end > zip_start
                             && verify_bytes_at(file, cd_abs, &[0x50, 0x4B, 0x01, 0x02])
                             && verify_bytes_at(file, zip_start, &[0x50, 0x4B, 0x03, 0x04])
                         {
-                            return Some(zip_start);
+                            return Some((zip_start, zip_end - zip_start));
                         }
                     }
                 }
@@ -226,9 +243,10 @@ fn find_embedded_zip_eocd(file: &mut File, file_len: u64) -> Option<u64> {
                 {
                     if let Some(local_off) = read_first_cd_local_offset(file, cd_offset) {
                         if local_off > 0
+                            && zip_end > local_off
                             && verify_bytes_at(file, local_off, &[0x50, 0x4B, 0x03, 0x04])
                         {
-                            return Some(local_off);
+                            return Some((local_off, zip_end - local_off));
                         }
                     }
                 }
@@ -348,4 +366,77 @@ fn scan_embedded_7z_or_rar(file: &mut File, file_len: u64) -> Option<(ArchiveFor
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detector::{DetectOptions, detect_file};
+    use std::fs;
+
+    fn make_zip_with_comment(entry_name: &[u8], comment: &[u8]) -> Vec<u8> {
+        let mut zip = Vec::new();
+        zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        zip.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        zip.extend_from_slice(&[0; 12]);
+        zip.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(entry_name);
+        let cd_offset = zip.len() as u32;
+        zip.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        zip.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        zip.extend_from_slice(&[0; 12]);
+        zip.extend_from_slice(&(entry_name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&[0; 14]);
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(entry_name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+        zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        zip.extend_from_slice(&[0, 0, 0, 0]);
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        zip.extend_from_slice(comment);
+        zip
+    }
+
+    #[test]
+    fn test_polyglot_zip_with_trailing_padding_and_exact_trim() {
+        let dir = std::env::temp_dir().join("oh_unzip_polyglot_tail_tests");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut data = vec![
+            0x00, 0x00, 0x00, 0x20, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0x00, 0x00,
+            0x02, 0x00,
+        ];
+        data.resize(4096, 0x22);
+
+        let zip_payload = make_zip_with_comment(b"AAA/inner.zip", b"SHA-256 Hash of 'AAA'");
+        data.extend_from_slice(&zip_payload);
+
+        // Append anti-censor trailing padding: decoy 7z header + noise + empty MP4 `mdat` atom
+        data.extend_from_slice(b"7z\xBC\xAF\x27\x1C\xD7\x92");
+        data.extend_from_slice(&vec![0x5Au8; 17_410]);
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x08, b'm', b'd', b'a', b't']);
+
+        let src = dir.join("video_stego.mp4");
+        let dst = dir.join("carved.zip");
+        fs::write(&src, &data).unwrap();
+
+        let det = detect_file(&src, DetectOptions::default()).expect("should detect polyglot zip");
+        assert_eq!(det.format, ArchiveFormat::Zip);
+        assert_eq!(det.stego_tool(), Some("polyglot"));
+
+        let restorer = det.stego.as_ref().unwrap();
+        let cancel = AtomicBool::new(false);
+        restorer
+            .restore_to(&src, &dst, &cancel, &mut |_| {})
+            .expect("should carve clean zip");
+        assert_eq!(fs::read(&dst).unwrap(), zip_payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

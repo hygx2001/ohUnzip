@@ -408,20 +408,21 @@ impl OhUnzipApp {
         if matches!(task.status, TaskStatus::Running) {
             let pct = (task.progress as f32 / 100.0).clamp(0.03, 1.0);
             card = card.child(
-                div()
-                    .ml(px(23.))
-                    .h(px(3.))
-                    .w_full()
-                    .rounded_full()
-                    .bg(theme.secondary)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(pct))
-                            .rounded_full()
-                            .bg(theme.primary),
-                    ),
+                div().w_full().pl(px(23.)).child(
+                    div()
+                        .h(px(3.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(theme.secondary)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(pct))
+                                .rounded_full()
+                                .bg(theme.primary),
+                        ),
+                ),
             );
         }
 

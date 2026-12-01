@@ -97,6 +97,7 @@ pub struct OhUnzipApp {
     pub(super) new_pw_input: Entity<InputState>,
     pub(super) seven_zip_path_input: Entity<InputState>,
     pub(super) custom_out_dir_input: Entity<InputState>,
+    pub(super) max_bomb_gb_input: Entity<InputState>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -128,6 +129,13 @@ impl OhUnzipApp {
             InputState::new(window, cx)
                 .placeholder("输出目录路径")
                 .default_value(out_val)
+        });
+
+        let bomb_val = settings_page::format_bomb_limit_gb(config.max_total_extract_mb);
+        let max_bomb_gb_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0=不限")
+                .default_value(bomb_val)
         });
 
         let sub_pw = cx.subscribe_in(
@@ -169,6 +177,28 @@ impl OhUnzipApp {
             },
         );
 
+        let sub_bomb = cx.subscribe_in(
+            &max_bomb_gb_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let raw = this.max_bomb_gb_input.read(cx).value().to_string();
+                    if let Some(mb) = settings_page::parse_bomb_limit_gb(&raw) {
+                        if this.config.max_total_extract_mb != mb {
+                            this.config.max_total_extract_mb = mb;
+                            this.save_config();
+                            cx.notify();
+                        }
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    let raw = this.max_bomb_gb_input.read(cx).value().to_string();
+                    this.apply_bomb_limit_input(&raw, window, cx);
+                }
+                _ => {}
+            },
+        );
+
         let logs_expanded = config.logs_expanded;
         let focus_handle = cx.focus_handle();
 
@@ -187,7 +217,8 @@ impl OhUnzipApp {
             new_pw_input,
             seven_zip_path_input,
             custom_out_dir_input,
-            _subscriptions: vec![sub_pw, sub_sz, sub_out],
+            max_bomb_gb_input,
+            _subscriptions: vec![sub_pw, sub_sz, sub_out, sub_bomb],
         };
 
         if let Some(rx) = ipc_rx {

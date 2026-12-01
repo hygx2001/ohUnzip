@@ -64,6 +64,17 @@ pub trait StegoRestorer: Send + Sync {
         on_progress: &mut dyn FnMut(u8),
     ) -> Result<(), StegoError>;
 
+    /// Optional: restores the hidden archive directly in-place on `path`, modifying the source
+    /// file itself without creating a full-file copy. Returns `None` if unsupported.
+    fn restore_in_place(
+        &self,
+        _path: &Path,
+        _cancel_flag: &AtomicBool,
+        _on_progress: &mut dyn FnMut(u8),
+    ) -> Option<Result<(), StegoError>> {
+        None
+    }
+
     /// Optional: probes whether a sibling split volume (e.g. `.002.mp4`) was also disguised
     /// by this tool and returns a restorer for that sibling.
     fn probe_split_sibling(

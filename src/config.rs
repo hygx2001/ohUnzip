@@ -64,6 +64,66 @@ impl ExportFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ParserFallbackMode {
+    #[default]
+    Off,
+    Auto,
+    Standard,
+    Exhaustive,
+}
+
+impl ParserFallbackMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Auto, Self::Standard, Self::Exhaustive];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Auto => "#:a 自动混合",
+            Self::Standard => "# 标准",
+            Self::Exhaustive => "#:e 穷举",
+        }
+    }
+
+    pub fn seven_zip_type_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("-t#:a"),
+            Self::Standard => Some("-t#"),
+            Self::Exhaustive => Some("-t#:e"),
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Auto => "#:a",
+            Self::Standard => "#",
+            Self::Exhaustive => "#:e",
+        }
+    }
+}
+
+/// Backward-compatible deserializer so legacy `"experimental_parser_mode": true/false`
+/// configs seamlessly migrate to `ParserFallbackMode::Standard` / `Off`.
+fn deserialize_parser_fallback_mode<'de, D>(deserializer: D) -> Result<ParserFallbackMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Bool(bool),
+        Mode(ParserFallbackMode),
+    }
+
+    match Raw::deserialize(deserializer)? {
+        Raw::Bool(false) => Ok(ParserFallbackMode::Off),
+        Raw::Bool(true) => Ok(ParserFallbackMode::Standard),
+        Raw::Mode(m) => Ok(m),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -82,6 +142,9 @@ pub struct AppConfig {
     pub theme: String,
     pub move_source_to_trash: bool,
     pub notify_on_complete: bool,
+    #[serde(deserialize_with = "deserialize_parser_fallback_mode")]
+    pub experimental_parser_mode: ParserFallbackMode,
+    pub experimental_apate_in_place: bool,
 }
 
 impl Default for AppConfig {
@@ -102,6 +165,8 @@ impl Default for AppConfig {
             theme: "light".to_string(),
             move_source_to_trash: false,
             notify_on_complete: true,
+            experimental_parser_mode: ParserFallbackMode::Off,
+            experimental_apate_in_place: false,
         }
     }
 }
@@ -593,5 +658,30 @@ mod tests {
 
         let r2 = parse_import_passwords("x\ty\tz", ImportDelimiter::Custom, r"\t");
         assert_eq!(r2, vec!["x", "y", "z"]);
+    }
+
+    #[test]
+    fn test_parser_fallback_mode_serde_and_legacy_bool() {
+        let legacy_true: AppConfig =
+            serde_json::from_str(r#"{"experimental_parser_mode": true}"#).unwrap();
+        assert_eq!(
+            legacy_true.experimental_parser_mode,
+            ParserFallbackMode::Standard
+        );
+
+        let legacy_false: AppConfig =
+            serde_json::from_str(r#"{"experimental_parser_mode": false}"#).unwrap();
+        assert_eq!(
+            legacy_false.experimental_parser_mode,
+            ParserFallbackMode::Off
+        );
+
+        for mode in ParserFallbackMode::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.experimental_parser_mode = mode;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.experimental_parser_mode, mode);
+        }
     }
 }
