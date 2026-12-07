@@ -3,6 +3,7 @@ use crate::detector::{
     self, ArchiveFormat, DetectOptions, DetectedArchive, DisguisedSplitInfo, TrickKind,
     extract_password_hints_from_filename,
 };
+use crate::logger::{log_debug, log_error, log_info, log_warn};
 use crate::lz4::{self, Lz4Error};
 use crate::seven_zip::new_hidden_command;
 use crate::stego::{StegoError, StegoMatch, StegoRestorer, polyglot::OffsetRestorer};
@@ -15,7 +16,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub enum ExtractEvent {
@@ -83,6 +84,18 @@ pub fn run_extraction_job(
     cancel_flag: Arc<AtomicBool>,
     tx: Sender<ExtractEvent>,
 ) {
+    let job_started = Instant::now();
+    log_info!(
+        "extractor",
+        "开始解压任务: src={}, target={:?}, codepage={:?}, has_manual_pw={}, in_place_source={}, parser_mode={:?}",
+        source_path.display(),
+        output_target,
+        codepage,
+        manual_password.as_ref().is_some_and(|s| !s.is_empty()),
+        config.experimental_in_place_source,
+        config.experimental_parser_mode
+    );
+
     let mut ctx = ExtractionContext {
         seven_zip,
         config,
@@ -96,11 +109,13 @@ pub fn run_extraction_job(
     };
 
     if ctx.is_cancelled() {
+        log_warn!("extractor", "任务启动前已取消: {}", source_path.display());
         let _ = ctx.tx.send(ExtractEvent::Cancelled);
         return;
     }
 
     if !source_path.exists() {
+        log_error!("extractor", "源文件不存在: {}", source_path.display());
         let _ = ctx.tx.send(ExtractEvent::Failed("文件不存在或已被移除".into()));
         return;
     }
@@ -119,16 +134,19 @@ pub fn run_extraction_job(
             None => match ctx.probe_with_7z_parser(&source_path) {
                 Ok(Some(d)) => d,
                 Ok(None) => {
+                    log_warn!("extractor", "未检测到压缩包特征: {}", source_path.display());
                     let _ = ctx.tx.send(ExtractEvent::Failed(
                         "未检测到压缩包特征（非压缩包，或已跳过组件/文档）".into(),
                     ));
                     return;
                 }
                 Err(ExtractError::Cancelled) => {
+                    log_warn!("extractor", "解析器探测期间被取消: {}", source_path.display());
                     let _ = ctx.tx.send(ExtractEvent::Cancelled);
                     return;
                 }
                 Err(ExtractError::Fatal(msg)) => {
+                    log_error!("extractor", "解析器探测失败: {} -> {}", source_path.display(), msg);
                     let _ = ctx.tx.send(ExtractEvent::Failed(msg));
                     return;
                 }
@@ -136,6 +154,12 @@ pub fn run_extraction_job(
                     archive_path,
                     message,
                 }) => {
+                    log_warn!(
+                        "extractor",
+                        "解析器探测需要密码: {} -> {}",
+                        archive_path.display(),
+                        message
+                    );
                     let _ = ctx.tx.send(ExtractEvent::NeedPassword {
                         archive_path,
                         message,
@@ -145,6 +169,16 @@ pub fn run_extraction_job(
             },
         },
     };
+
+    log_info!(
+        "extractor",
+        "识别完成: src={}, fmt={:?}, trick={:?}, is_split={}, stego={:?}",
+        source_path.display(),
+        detected.format,
+        detected.trick,
+        detected.is_split,
+        detected.stego.as_ref().map(|s| s.tool_id())
+    );
 
     let _ = ctx.tx.send(ExtractEvent::Format(detected.format));
     if let Some(cp) = ctx.codepage {
@@ -189,6 +223,16 @@ pub fn run_extraction_job(
             }
 
             let file_count = count_files_recursively(&final_output_dir);
+            log_info!(
+                "extractor",
+                "解压任务完成: src={}, out={}, files={}, max_depth={}, total_bytes={}, elapsed_ms={}",
+                source_path.display(),
+                final_output_dir.display(),
+                file_count,
+                ctx.max_depth_reached,
+                ctx.total_extracted_bytes,
+                job_started.elapsed().as_millis()
+            );
             let _ = ctx.tx.send(ExtractEvent::Progress(100));
             let _ = ctx.tx.send(ExtractEvent::Completed {
                 output_dir: final_output_dir,
@@ -197,18 +241,38 @@ pub fn run_extraction_job(
             });
         }
         Err(ExtractError::Cancelled) => {
+            log_warn!(
+                "extractor",
+                "解压任务已取消: src={}, elapsed_ms={}",
+                source_path.display(),
+                job_started.elapsed().as_millis()
+            );
             let _ = ctx.tx.send(ExtractEvent::Cancelled);
         }
         Err(ExtractError::NeedPassword {
             archive_path,
             message,
         }) => {
+            log_warn!(
+                "extractor",
+                "解压需要密码: archive={}, msg={}, elapsed_ms={}",
+                archive_path.display(),
+                message,
+                job_started.elapsed().as_millis()
+            );
             let _ = ctx.tx.send(ExtractEvent::NeedPassword {
                 archive_path,
                 message,
             });
         }
         Err(ExtractError::Fatal(msg)) => {
+            log_error!(
+                "extractor",
+                "解压任务失败: src={}, err={}, elapsed_ms={}",
+                source_path.display(),
+                msg,
+                job_started.elapsed().as_millis()
+            );
             let _ = ctx.tx.send(ExtractEvent::Failed(msg));
         }
     }
@@ -277,8 +341,7 @@ impl ExtractionContext {
         let mut _split_guard: Option<TempDirGuard> = None;
 
         let (actual_archive, force_type) = if let Some(ref stego) = detected.stego {
-            let use_in_place =
-                self.config.experimental_apate_in_place && stego.tool_id() == "apate";
+            let use_in_place = self.config.experimental_in_place_source;
             if detected.is_split {
                 let (guard, first_clean, restored_count, total_count, did_in_place) = self
                     .stage_stego_split_volumes(
@@ -291,10 +354,11 @@ impl ExtractionContext {
                     )?;
                 if did_in_place {
                     self.log(format!(
-                        "[第{}层] 已原地还原 {}/{} 个 Apate 隐写分卷（硬链接，无副本拷贝）→ {}",
+                        "[第{}层] 已原地还原 {}/{} 个 {} 隐写分卷（硬链接，无副本拷贝）→ {}",
                         depth + 1,
                         restored_count,
                         total_count,
+                        stego.tool_id(),
                         first_clean
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -320,8 +384,9 @@ impl ExtractionContext {
                     .try_restore_stego_in_place(archive_path, stego.as_ref(), detected.format, depth)?
             {
                 self.log(format!(
-                    "[第{}层] 已原地还原 Apate 源文件（直接操作文件本体，无副本拷贝）",
-                    depth + 1
+                    "[第{}层] 已原地还原 {} 隐写源文件（直接操作文件本体，无副本拷贝）",
+                    depth + 1,
+                    stego.tool_id()
                 ));
                 let ftype = resolve_seven_zip_type(archive_path, detected.format);
                 (archive_path.to_path_buf(), ftype)
@@ -434,6 +499,13 @@ impl ExtractionContext {
                 self.total_extracted_bytes = self.total_extracted_bytes.saturating_add(layer_bytes);
                 let max_bytes = self.config.max_total_extract_mb.saturating_mul(1024 * 1024);
                 if max_bytes > 0 && self.total_extracted_bytes > max_bytes {
+                    log_warn!(
+                        "extractor",
+                        "触发防炸弹保护: depth={}, total_bytes={}, limit_bytes={}",
+                        depth + 1,
+                        self.total_extracted_bytes,
+                        max_bytes
+                    );
                     let _ = fs::remove_dir_all(&staging_dir);
                     return Err(ExtractError::Fatal(format!(
                         "触发防压缩炸弹保护：累计解压体积已超过 {} MB",
@@ -442,6 +514,14 @@ impl ExtractionContext {
                 }
 
                 finalize_staging_dir(&staging_dir, target_dir).map_err(ExtractError::Fatal)?;
+                log_info!(
+                    "extractor",
+                    "第{}层解压完成: archive={}, layer_bytes={}, out={}",
+                    depth + 1,
+                    archive_path.display(),
+                    layer_bytes,
+                    target_dir.display()
+                );
                 self.log(format!(
                     "[第{}层] 解压完成 → {}",
                     depth + 1,
@@ -630,6 +710,12 @@ impl ExtractionContext {
         if force_type.is_some()
             && matches!(probe, EncryptionProbe::Fatal(_) | EncryptionProbe::Unknown)
         {
+            log_warn!(
+                "extractor",
+                "显式 -t{:?} 加密探测失败，回退至 7z 自动格式探测: archive={}",
+                force_type,
+                actual_archive.display()
+            );
             let (retry_probe, retry_hints) = self.probe_archive_encryption(actual_archive, None);
             if !matches!(
                 retry_probe,
@@ -642,6 +728,23 @@ impl ExtractionContext {
                 }
             }
         }
+        log_debug!(
+            "extractor",
+            "加密探测结果: depth={}, archive={}, force_type={:?}, probe={}, base_candidates={}, comment_hints={}",
+            depth + 1,
+            actual_archive.display(),
+            force_type,
+            match &probe {
+                EncryptionProbe::Unencrypted => "Unencrypted",
+                EncryptionProbe::HeaderEncrypted => "HeaderEncrypted",
+                EncryptionProbe::DataEncrypted { smallest_entry: Some(_) } => "DataEncrypted(pretest)",
+                EncryptionProbe::DataEncrypted { smallest_entry: None } => "DataEncrypted(direct)",
+                EncryptionProbe::Fatal(_) => "Fatal",
+                EncryptionProbe::Unknown => "Unknown",
+            },
+            base_candidates.len(),
+            comment_hints.len()
+        );
 
         // Merge any password hints discovered inside the archive's Comment field right near the front!
         let mut candidates: Vec<String> = Vec::with_capacity(base_candidates.len() + comment_hints.len());
@@ -939,6 +1042,15 @@ impl ExtractionContext {
         };
 
         let tag = mode.short_tag();
+        let started = Instant::now();
+        log_debug!(
+            "extractor",
+            "启动 7z 解析器回退探测: mode={:?}, arg={}, path={}, size={}",
+            mode,
+            type_arg,
+            path.display(),
+            file_len
+        );
         self.stage(format!("正在使用 {tag} 解析器模式扫描..."));
 
         let mut cmd = new_hidden_command(&self.seven_zip);
@@ -998,9 +1110,26 @@ impl ExtractionContext {
 
         let slt = String::from_utf8_lossy(&stdout_bytes);
         let Some((fmt, offset, size)) = parse_7z_parser_slt_best_segment(&slt, file_len) else {
+            log_debug!(
+                "extractor",
+                "7z 解析器模式未发现有效归档分段: mode={:?}, path={}, elapsed_ms={}",
+                mode,
+                path.display(),
+                started.elapsed().as_millis()
+            );
             return Ok(None);
         };
 
+        log_info!(
+            "extractor",
+            "7z 解析器模式命中分段: mode={:?}, path={}, fmt={:?}, offset={}, size={}, elapsed_ms={}",
+            mode,
+            path.display(),
+            fmt,
+            offset,
+            size,
+            started.elapsed().as_millis()
+        );
         self.log(format!(
             "[{tag} 解析器模式] 扫描命中 {} 分段（偏移 {}, 大小 {}）",
             fmt.display_name(),
@@ -1255,6 +1384,16 @@ impl ExtractionContext {
         out_dir: &Path,
         pw: &str,
     ) -> Result<(), SevenZRunError> {
+        let started = Instant::now();
+        log_debug!(
+            "extractor",
+            "执行 7z x: archive={}, force_type={:?}, out_dir={}, has_pw={}, codepage={:?}",
+            archive.display(),
+            force_type,
+            out_dir.display(),
+            !pw.is_empty(),
+            self.codepage
+        );
         let mut cmd = new_hidden_command(&self.seven_zip);
         cmd.arg("x")
             .arg("-y")
@@ -1347,6 +1486,12 @@ impl ExtractionContext {
         }
 
         if status.success() {
+            log_debug!(
+                "extractor",
+                "7z x 成功: archive={}, elapsed_ms={}",
+                archive.display(),
+                started.elapsed().as_millis()
+            );
             return Ok(());
         }
 
@@ -1354,6 +1499,13 @@ impl ExtractionContext {
             "{}\n{}",
             String::from_utf8_lossy(&stdout_bytes),
             String::from_utf8_lossy(&stderr_bytes)
+        );
+        log_debug!(
+            "extractor",
+            "7z x 非零退出: archive={}, code={:?}, elapsed_ms={}",
+            archive.display(),
+            status.code(),
+            started.elapsed().as_millis()
         );
 
         if let Some(fatal) = classify_7z_missing_volume(&combined) {
@@ -3139,7 +3291,7 @@ Size = 8
         fs::write(&apate_mp4, &apate_bytes).unwrap();
 
         let mut cfg = AppConfig::default();
-        cfg.experimental_apate_in_place = true;
+        cfg.experimental_in_place_source = true;
         let (tx, rx) = mpsc::channel();
         run_extraction_job(
             apate_mp4.clone(),
@@ -3237,7 +3389,7 @@ Size = 8
         }
 
         let mut cfg_sp = AppConfig::default();
-        cfg_sp.experimental_apate_in_place = true;
+        cfg_sp.experimental_in_place_source = true;
         let (tx3, rx3) = mpsc::channel();
         run_extraction_job(
             disguised_vols[0].clone(),

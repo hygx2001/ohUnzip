@@ -1,3 +1,4 @@
+use crate::logger::log_debug;
 use crate::stego::{self, ProbeContext, ProbeCost, StegoMatch, StegoRestorer};
 use std::fmt;
 use std::fs::File;
@@ -630,6 +631,13 @@ pub fn detect_file_with_context(
     // They are real components, NOT disguised archives!
     if opts.skip_office_zip && is_protected_component_ext(&ext) {
         if is_nested || !is_inspectable_doc_ext(&ext) {
+            log_debug!(
+                "detector",
+                "跳过受保护组件后缀: path={}, ext={}, is_nested={}",
+                path.display(),
+                ext,
+                is_nested
+            );
             return None;
         }
     }

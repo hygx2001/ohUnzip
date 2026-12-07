@@ -4,6 +4,7 @@ mod config;
 mod context_menu;
 mod detector;
 mod extractor;
+mod logger;
 mod lz4;
 mod notify;
 mod seven_zip;
@@ -58,11 +59,30 @@ fn parse_startup_action() -> Option<StartupAction> {
 }
 
 fn main() {
+    let initial_cfg = config::AppConfig::load();
+    logger::configure(initial_cfg.log_enabled, initial_cfg.log_level);
+
     let startup_action = parse_startup_action();
+    logger::log_info!(
+        "main",
+        "OhUnzip v{} 启动 (pid={}, parser_mode={:?}, in_place_source={}, exit_on_complete={}, has_startup_action={})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        initial_cfg.experimental_parser_mode,
+        initial_cfg.experimental_in_place_source,
+        initial_cfg.exit_on_complete,
+        startup_action.is_some()
+    );
 
     let ipc_rx = match single_instance::init_single_instance(startup_action.as_ref()) {
-        InstanceRole::Primary(rx) => Arc::new(Mutex::new(Some(rx))),
-        InstanceRole::SecondaryForwarded => return,
+        InstanceRole::Primary(rx) => {
+            logger::log_debug!("main", "单实例选举为主实例");
+            Arc::new(Mutex::new(Some(rx)))
+        }
+        InstanceRole::SecondaryForwarded => {
+            logger::log_info!("main", "已将启动参数转发至运行中的主实例，当前进程退出");
+            return;
+        }
     };
 
     application()
@@ -70,7 +90,6 @@ fn main() {
         .run(move |cx| {
             init(cx);
 
-            let initial_cfg = config::AppConfig::load();
             theme::apply_theme(&initial_cfg.theme, cx);
 
             let init_height = if initial_cfg.logs_expanded {

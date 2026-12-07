@@ -1,3 +1,4 @@
+use crate::logger::{log_debug, log_info, log_warn};
 use crate::ui::StartupAction;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -48,6 +49,7 @@ pub enum InstanceRole {
 /// If another instance is already running, forwards `startup_action` to it and returns `SecondaryForwarded`.
 pub fn init_single_instance(startup_action: Option<&StartupAction>) -> InstanceRole {
     if let Ok(listener) = TcpListener::bind(IPC_ADDR) {
+        log_debug!("ipc", "IPC 监听已绑定: {}", IPC_ADDR);
         let (tx, rx) = mpsc::channel::<IpcMessage>();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -58,6 +60,7 @@ pub fn init_single_instance(startup_action: Option<&StartupAction>) -> InstanceR
                 if reader.read_line(&mut line).is_ok() {
                     if let Some(payload) = line.trim().strip_prefix(HELLO_MAGIC) {
                         if let Ok(msg) = serde_json::from_str::<IpcMessage>(payload.trim()) {
+                            log_debug!("ipc", "收到转发消息: {:?}", msg);
                             let _ = tx.send(msg);
                             let mut writer = &stream;
                             let _ = writer.write_all(b"OK\n");
@@ -74,7 +77,7 @@ pub fn init_single_instance(startup_action: Option<&StartupAction>) -> InstanceR
     let msg = IpcMessage::from_startup(startup_action);
     if let Ok(json) = serde_json::to_string(&msg) {
         let frame = format!("{HELLO_MAGIC} {json}\n");
-        for _ in 0..8 {
+        for attempt in 0..8 {
             if let Ok(mut stream) =
                 TcpStream::connect_timeout(&IPC_ADDR.parse().unwrap(), Duration::from_millis(250))
             {
@@ -84,6 +87,7 @@ pub fn init_single_instance(startup_action: Option<&StartupAction>) -> InstanceR
                     let mut resp = String::new();
                     let mut reader = BufReader::new(&stream);
                     if reader.read_line(&mut resp).is_ok() && resp.trim() == "OK" {
+                        log_info!("ipc", "消息已成功转发至主实例 (attempt={})", attempt + 1);
                         return InstanceRole::SecondaryForwarded;
                     }
                 }
@@ -93,6 +97,7 @@ pub fn init_single_instance(startup_action: Option<&StartupAction>) -> InstanceR
     }
 
     // Fallback: port occupied by an unrelated app, run normally with a dummy channel
+    log_warn!("ipc", "端口 {} 已被其他进程占用且转发失败，降级为独立模式", IPC_ADDR);
     let (_tx, rx) = mpsc::channel();
     InstanceRole::Primary(rx)
 }

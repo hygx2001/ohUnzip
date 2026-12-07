@@ -65,9 +65,44 @@ impl ExportFormat {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub enum ParserFallbackMode {
+pub enum LogLevel {
+    #[serde(alias = "debug", alias = "DEBUG")]
+    Debug,
     #[default]
+    #[serde(alias = "info", alias = "INFO")]
+    Info,
+    #[serde(alias = "warn", alias = "WARN")]
+    Warn,
+    #[serde(alias = "error", alias = "ERROR")]
+    Error,
+}
+
+impl LogLevel {
+    pub const ALL: [Self; 4] = [Self::Debug, Self::Info, Self::Warn, Self::Error];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::Error => 1,
+            Self::Warn => 2,
+            Self::Info => 3,
+            Self::Debug => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ParserFallbackMode {
     Off,
+    #[default]
     Auto,
     Standard,
     Exhaustive,
@@ -105,7 +140,8 @@ impl ParserFallbackMode {
 }
 
 /// Backward-compatible deserializer so legacy `"experimental_parser_mode": true/false`
-/// configs seamlessly migrate to `ParserFallbackMode::Standard` / `Off`.
+/// configs seamlessly migrate to `ParserFallbackMode::Standard` / `Off`, and missing/null
+/// values default to `ParserFallbackMode::Auto`.
 fn deserialize_parser_fallback_mode<'de, D>(deserializer: D) -> Result<ParserFallbackMode, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -117,10 +153,11 @@ where
         Mode(ParserFallbackMode),
     }
 
-    match Raw::deserialize(deserializer)? {
-        Raw::Bool(false) => Ok(ParserFallbackMode::Off),
-        Raw::Bool(true) => Ok(ParserFallbackMode::Standard),
-        Raw::Mode(m) => Ok(m),
+    match Option::<Raw>::deserialize(deserializer)? {
+        None => Ok(ParserFallbackMode::Auto),
+        Some(Raw::Bool(false)) => Ok(ParserFallbackMode::Off),
+        Some(Raw::Bool(true)) => Ok(ParserFallbackMode::Standard),
+        Some(Raw::Mode(m)) => Ok(m),
     }
 }
 
@@ -142,9 +179,13 @@ pub struct AppConfig {
     pub theme: String,
     pub move_source_to_trash: bool,
     pub notify_on_complete: bool,
+    pub exit_on_complete: bool,
+    pub log_enabled: bool,
+    pub log_level: LogLevel,
     #[serde(deserialize_with = "deserialize_parser_fallback_mode")]
     pub experimental_parser_mode: ParserFallbackMode,
-    pub experimental_apate_in_place: bool,
+    #[serde(alias = "experimental_apate_in_place")]
+    pub experimental_in_place_source: bool,
 }
 
 impl Default for AppConfig {
@@ -165,8 +206,11 @@ impl Default for AppConfig {
             theme: "light".to_string(),
             move_source_to_trash: false,
             notify_on_complete: true,
-            experimental_parser_mode: ParserFallbackMode::Off,
-            experimental_apate_in_place: false,
+            exit_on_complete: false,
+            log_enabled: false,
+            log_level: LogLevel::Info,
+            experimental_parser_mode: ParserFallbackMode::Auto,
+            experimental_in_place_source: false,
         }
     }
 }
@@ -662,6 +706,24 @@ mod tests {
 
     #[test]
     fn test_parser_fallback_mode_serde_and_legacy_bool() {
+        // Legacy config missing `experimental_parser_mode` must default to Auto
+        let legacy_missing: AppConfig = serde_json::from_str(r#"{"max_depth": 5}"#).unwrap();
+        assert_eq!(
+            legacy_missing.experimental_parser_mode,
+            ParserFallbackMode::Auto
+        );
+        assert!(!legacy_missing.experimental_in_place_source);
+        assert!(!legacy_missing.log_enabled);
+        assert_eq!(legacy_missing.log_level, LogLevel::Info);
+        assert!(!legacy_missing.exit_on_complete);
+
+        let legacy_null: AppConfig =
+            serde_json::from_str(r#"{"experimental_parser_mode": null}"#).unwrap();
+        assert_eq!(
+            legacy_null.experimental_parser_mode,
+            ParserFallbackMode::Auto
+        );
+
         let legacy_true: AppConfig =
             serde_json::from_str(r#"{"experimental_parser_mode": true}"#).unwrap();
         assert_eq!(
@@ -676,12 +738,27 @@ mod tests {
             ParserFallbackMode::Off
         );
 
+        // Legacy `experimental_apate_in_place` migrates into `experimental_in_place_source`
+        let legacy_inplace: AppConfig =
+            serde_json::from_str(r#"{"experimental_apate_in_place": true}"#).unwrap();
+        assert!(legacy_inplace.experimental_in_place_source);
+
         for mode in ParserFallbackMode::ALL {
             let mut cfg = AppConfig::default();
             cfg.experimental_parser_mode = mode;
             let json = serde_json::to_string(&cfg).unwrap();
             let parsed: AppConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed.experimental_parser_mode, mode);
+        }
+
+        for level in LogLevel::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.log_enabled = true;
+            cfg.log_level = level;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+            assert!(parsed.log_enabled);
+            assert_eq!(parsed.log_level, level);
         }
     }
 }

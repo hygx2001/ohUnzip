@@ -7,6 +7,7 @@ use crate::config::AppConfig;
 use crate::context_menu;
 use crate::detector::{self, ArchiveFormat};
 use crate::extractor::{self, ExtractEvent, OutputTarget};
+use crate::logger::{log_debug, log_error, log_info, log_warn};
 use crate::notify;
 use crate::seven_zip::{self, SevenZipInfo};
 use crate::single_instance::IpcMessage;
@@ -93,6 +94,7 @@ pub struct OhUnzipApp {
     pub(super) tasks: Vec<ExtractTask>,
     pub(super) next_task_id: u64,
     pub(super) toast: Option<(String, bool)>,
+    pub(super) auto_exit_scheduled: bool,
 
     pub(super) new_pw_input: Entity<InputState>,
     pub(super) seven_zip_path_input: Entity<InputState>,
@@ -214,6 +216,7 @@ impl OhUnzipApp {
             tasks: Vec::new(),
             next_task_id: 1,
             toast: None,
+            auto_exit_scheduled: false,
             new_pw_input,
             seven_zip_path_input,
             custom_out_dir_input,
@@ -484,6 +487,13 @@ impl OhUnzipApp {
         self.page = Page::Main;
         self.sync_window_height(window);
         self.toast = None;
+        self.auto_exit_scheduled = false;
+        log_info!(
+            "ui",
+            "加入解压队列: count={}, target={:?}",
+            expanded.len(),
+            output_target
+        );
 
         for file_path in expanded {
             let task_id = self.next_task_id;
@@ -656,6 +666,7 @@ impl OhUnzipApp {
         let mut hit_passwords = Vec::new();
         let mut needs_pw_input = false;
         let mut notify_msg: Option<(String, String)> = None;
+        let mut any_completed = false;
 
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
             for ev in events {
@@ -688,6 +699,7 @@ impl OhUnzipApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("压缩包");
+                        log_warn!("ui", "任务 #{task_id} 需要密码: {file_label}");
                         task.stage = "需要密码".into();
                         task.status = TaskStatus::NeedPassword {
                             message: format!("{file_label}: {message}"),
@@ -703,6 +715,14 @@ impl OhUnzipApp {
                         extracted_files,
                         max_depth_reached,
                     } => {
+                        any_completed = true;
+                        log_info!(
+                            "ui",
+                            "任务 #{task_id} 完成: name={}, files={}, max_depth={}",
+                            task.display_name,
+                            extracted_files,
+                            max_depth_reached
+                        );
                         task.stage = "完成".into();
                         task.progress = 100;
                         task.nesting_depth = max_depth_reached;
@@ -717,11 +737,13 @@ impl OhUnzipApp {
                         ));
                     }
                     ExtractEvent::Cancelled => {
+                        log_warn!("ui", "任务 #{task_id} 已取消: {}", task.display_name);
                         task.stage = "已取消".into();
                         task.status = TaskStatus::Cancelled;
                         task.logs.push("任务已被用户取消".into());
                     }
                     ExtractEvent::Failed(err) => {
+                        log_error!("ui", "任务 #{task_id} 失败: {} -> {err}", task.display_name);
                         task.stage = "失败".into();
                         task.status = TaskStatus::Failed(err);
                     }
@@ -761,7 +783,52 @@ impl OhUnzipApp {
         }
 
         self.pump_queue(window, cx);
+        if any_completed {
+            self.schedule_auto_exit_if_ready(window, cx);
+        }
         cx.notify();
+    }
+
+    fn should_auto_exit(&self) -> bool {
+        if !self.config.exit_on_complete || self.tasks.is_empty() {
+            return false;
+        }
+        let mut has_completed = false;
+        for task in &self.tasks {
+            match task.status {
+                TaskStatus::Completed { .. } => has_completed = true,
+                TaskStatus::Cancelled => {}
+                TaskStatus::Queued
+                | TaskStatus::Running
+                | TaskStatus::NeedPassword { .. }
+                | TaskStatus::Failed(_) => return false,
+            }
+        }
+        has_completed
+    }
+
+    fn schedule_auto_exit_if_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auto_exit_scheduled || !self.should_auto_exit() {
+            return;
+        }
+        self.auto_exit_scheduled = true;
+        log_info!("ui", "所有解压任务均已完成，将在 600ms 后自动退出");
+
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if app.should_auto_exit() {
+                    log_info!("ui", "触发解压完成后自动退出");
+                    cx.quit();
+                } else {
+                    log_debug!("ui", "自动退出条件已变更（有新任务或开关已关闭），取消退出");
+                    app.auto_exit_scheduled = false;
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn cancel_task(&mut self, task_id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -801,6 +868,12 @@ impl OhUnzipApp {
         }
 
         let new_cancel = Arc::new(AtomicBool::new(false));
+        self.auto_exit_scheduled = false;
+        log_info!(
+            "ui",
+            "重试任务 #{task_id} (codepage={:?})",
+            codepage
+        );
         let (manual_pw, old_garbled_dir) = {
             let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) else {
                 return;

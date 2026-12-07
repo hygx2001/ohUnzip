@@ -1,6 +1,7 @@
 use super::OhUnzipApp;
-use crate::config::{AppConfig, OutputMode, ParserFallbackMode};
+use crate::config::{AppConfig, LogLevel, OutputMode, ParserFallbackMode};
 use crate::context_menu;
+use crate::logger::{self, log_info};
 use crate::seven_zip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -345,6 +346,19 @@ impl OhUnzipApp {
                         }),
                         cx,
                     ))
+                    .child(self.toggle_row(
+                        "opt-exit-on-complete",
+                        "解压完成后退出",
+                        self.config.exit_on_complete,
+                        cx.listener(|this, v: &bool, _, cx| {
+                            this.config.exit_on_complete = *v;
+                            this.save_config();
+                            log_info!("settings", "解压完成后退出 -> {}", *v);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(self.render_program_log_row(cx))
                     .child(
                         h_flex()
                             .w_full()
@@ -435,21 +449,7 @@ impl OhUnzipApp {
                             .child("实验性"),
                     )
                     .child(self.render_parser_mode_row(cx))
-                    .child(self.toggle_row(
-                        "opt-exp-apate-inplace",
-                        "Apate源文件操作",
-                        self.config.experimental_apate_in_place,
-                        cx.listener(|this, v: &bool, _, cx| {
-                            this.config.experimental_apate_in_place = *v;
-                            this.save_config();
-                            if *v {
-                                this.set_toast("已开启：Apate 隐写将直接改写源文件本体", false, cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }),
-                        cx,
-                    )),
+                    .child(self.render_in_place_source_row(cx)),
             )
             .when(AppConfig::is_portable_mode(), |el| {
                 el.child(
@@ -507,7 +507,7 @@ impl OhUnzipApp {
                         .child(
                             div()
                                 .text_color(t.muted_foreground)
-                                .child("• #:a 自动混合：未知后缀自动切入解析器，速度与兼容均衡"),
+                                .child("• #:a 自动混合（默认）：未知后缀自动切入解析器，速度与兼容均衡"),
                         )
                         .child(
                             div()
@@ -567,6 +567,7 @@ impl OhUnzipApp {
                                 let _ = weak.update(cx, |app, cx| {
                                     app.config.experimental_parser_mode = mode;
                                     app.save_config();
+                                    log_info!("settings", "回退解析器模式 -> {:?}", mode);
                                     if mode == ParserFallbackMode::Off {
                                         cx.notify();
                                     } else {
@@ -602,6 +603,249 @@ impl OhUnzipApp {
             .justify_between()
             .child(label_with_tooltip)
             .child(dropdown)
+    }
+
+    fn render_in_place_source_row(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let label_with_tooltip = h_flex()
+            .id("opt-in-place-source-tip")
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .child(div().text_sm().text_color(theme.foreground).child("源文件操作"))
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .size(px(13.))
+                    .text_color(theme.warning),
+            )
+            .tooltip(|window, cx| {
+                Tooltip::element(|_, cx| {
+                    let t = cx.theme();
+                    v_flex()
+                        .w(px(290.))
+                        .gap_1()
+                        .py_1()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(t.popover_foreground)
+                                .child("直接原地改写源文件本体（免去大文件副本拷贝）："),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• Apate 隐写：毫秒级原地覆写头部并截断尾部"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• 图种 / 拼接 / 解析器分段：原地剥离前导与尾部冗余，省去双倍空间"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.warning)
+                                .child("• 注意：会永久将源文件改写为真实压缩包，请确认无需保留伪装外壳再开启"),
+                        )
+                })
+                .build(window, cx)
+            });
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(label_with_tooltip)
+            .child(
+                Switch::new("opt-exp-in-place-source")
+                    .checked(self.config.experimental_in_place_source)
+                    .on_change(cx.listener(|this, v: &bool, _, cx| {
+                        this.config.experimental_in_place_source = *v;
+                        this.save_config();
+                        log_info!("settings", "源文件操作 -> {}", *v);
+                        if *v {
+                            this.set_toast("已开启：支持的隐写文件将直接原地改写源文件", false, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
+    fn render_program_log_row(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let enabled = self.config.log_enabled;
+        let active_level = self.config.log_level;
+        let app_weak = cx.entity().downgrade();
+        let log_path_display = logger::log_file_path().display().to_string();
+
+        let label_with_tooltip = h_flex()
+            .id("opt-program-log-tip")
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .child(div().text_sm().text_color(theme.foreground).child("程序日志"))
+            .child(
+                Icon::new(IconName::Info)
+                    .size(px(13.))
+                    .text_color(theme.muted_foreground),
+            )
+            .tooltip(move |window, cx| {
+                let path_str = log_path_display.clone();
+                Tooltip::element(move |_, cx| {
+                    let t = cx.theme();
+                    v_flex()
+                        .w(px(290.))
+                        .gap_1()
+                        .py_1()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(t.popover_foreground)
+                                .child("将关键运行节点写入本地日志文件以便排查问题："),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• 级别：DEBUG（最详细）/ INFO / WARN / ERROR"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child("• 自动轮转：单文件上限 10 MB，不记录明文密码"),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child(format!("• 路径：{path_str}")),
+                        )
+                })
+                .build(window, cx)
+            });
+
+        let level_dropdown = Popover::new("log-level-pop")
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new("log-level-trigger")
+                    .xsmall()
+                    .secondary()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_xs().child(active_level.label()))
+                            .child(Icon::new(IconName::ChevronDown).size(px(12.))),
+                    ),
+            )
+            .content(move |_, _, cx| {
+                let t = cx.theme();
+                let pop = cx.entity();
+
+                v_flex().w(px(108.)).gap_0p5().children(
+                    LogLevel::ALL.into_iter().map(|level| {
+                        let is_active = level == active_level;
+                        let weak = app_weak.clone();
+                        let pop_c = pop.clone();
+
+                        h_flex()
+                            .id(SharedString::from(format!("log-level-{level:?}")))
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .bg(if is_active {
+                                t.secondary.opacity(0.75)
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(|s| s.bg(t.secondary.opacity(0.6)))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak.update(cx, |app, cx| {
+                                    app.config.log_level = level;
+                                    app.save_config();
+                                    logger::configure(app.config.log_enabled, app.config.log_level);
+                                    if app.config.log_enabled {
+                                        app.set_toast(
+                                            format!("程序日志级别: {}", level.label()),
+                                            false,
+                                            cx,
+                                        );
+                                    } else {
+                                        cx.notify();
+                                    }
+                                });
+                                pop_c.update(cx, |st, cx| st.dismiss(window, cx));
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.foreground)
+                                    .child(level.label()),
+                            )
+                            .when(is_active, |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(13.))
+                                        .text_color(t.primary),
+                                )
+                            })
+                    }),
+                )
+            });
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(label_with_tooltip)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when(enabled, |el| {
+                        el.child(
+                            Button::new("open-log-dir")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::FolderOpen)
+                                .on_click(cx.listener(|_, _, window, cx| {
+                                    let log_path = logger::log_file_path();
+                                    let dir = log_path
+                                        .parent()
+                                        .unwrap_or_else(|| std::path::Path::new("."));
+                                    let _ = std::fs::create_dir_all(dir);
+                                    Self::open_in_file_manager(dir, window, cx);
+                                })),
+                        )
+                    })
+                    .child(level_dropdown)
+                    .child(
+                        Switch::new("opt-program-log")
+                            .checked(enabled)
+                            .on_change(cx.listener(|this, v: &bool, _, cx| {
+                                this.config.log_enabled = *v;
+                                this.save_config();
+                                logger::configure(this.config.log_enabled, this.config.log_level);
+                                if *v {
+                                    this.set_toast(
+                                        format!(
+                                            "已开启程序日志 ({})",
+                                            this.config.log_level.label()
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                } else {
+                                    this.set_toast("已关闭程序日志", false, cx);
+                                }
+                            })),
+                    ),
+            )
     }
 
     fn toggle_row(

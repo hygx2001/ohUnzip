@@ -2,11 +2,13 @@ use super::{ProbeContext, ProbeCost, StegoCodec, StegoError, StegoMatch, StegoRe
 use crate::detector::{
     ArchiveFormat, FileSource, format_bytes, validate_7z_start_header, validate_rar5_header_at,
 };
-use std::fs::File;
+use crate::logger::{log_debug, log_info, log_warn};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Codec for traditional polyglot / appended archives (e.g. `copy /b image.jpg+archive.zip`,
 /// appended ZIP/7z/RAR inside JPEG/PNG/GIF/MP4/PDF/etc.).
@@ -36,6 +38,15 @@ impl StegoCodec for PolyglotCodec {
 
         let (fmt, offset, length) = scan_embedded_archive(ctx.file, ctx.file_len)?;
         let carrier = detect_carrier_kind(ctx.header, ctx.ext);
+        log_debug!(
+            "polyglot",
+            "命中内嵌归档: path={}, fmt={:?}, carrier={}, offset={}, len={:?}",
+            ctx.path.display(),
+            fmt,
+            carrier,
+            offset,
+            length
+        );
         Some(StegoMatch {
             format: fmt,
             is_split: false,
@@ -82,6 +93,7 @@ impl StegoRestorer for OffsetRestorer {
         cancel_flag: &AtomicBool,
         on_progress: &mut dyn FnMut(u8),
     ) -> Result<(), StegoError> {
+        let started = Instant::now();
         let mut reader = File::open(src)
             .map_err(|e| StegoError::Message(format!("无法读取源文件: {e}")))?;
         let file_len = reader
@@ -102,12 +114,14 @@ impl StegoRestorer for OffsetRestorer {
             .map_err(|e| StegoError::Message(format!("无法定位隐写偏移: {e}")))?;
         let mut writer = File::create(dst)
             .map_err(|e| StegoError::Message(format!("无法创建临时载荷文件: {e}")))?;
+        let _ = writer.set_len(payload_len);
 
         let buf_size = (payload_len.min(4 * 1024 * 1024) as usize).max(4096);
         let mut buf = vec![0u8; buf_size];
         let mut copied = 0u64;
         while copied < payload_len {
             if cancel_flag.load(Ordering::Relaxed) {
+                log_warn!("polyglot", "临时还原被取消: src={}", src.display());
                 return Err(StegoError::Cancelled);
             }
             let want = ((payload_len - copied) as usize).min(buf.len());
@@ -127,8 +141,114 @@ impl StegoRestorer for OffsetRestorer {
             .flush()
             .map_err(|e| StegoError::Message(format!("刷新临时文件失败: {e}")))?;
 
+        log_info!(
+            "polyglot",
+            "临时剥离载荷完成: src={}, offset={}, bytes={}, elapsed_ms={}",
+            src.display(),
+            self.offset,
+            copied,
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
+
+    fn restore_in_place(
+        &self,
+        path: &Path,
+        cancel_flag: &AtomicBool,
+        on_progress: &mut dyn FnMut(u8),
+    ) -> Option<Result<(), StegoError>> {
+        Some(restore_offset_in_place(
+            path,
+            self.offset,
+            self.length,
+            cancel_flag,
+            on_progress,
+        ))
+    }
+}
+
+/// Strips leading carrier bytes `[0 .. offset)` and any trailing padding beyond `length`
+/// directly in-place on `path`, avoiding a second full-file temporary copy on disk.
+///
+/// Forward chunk shifting (`[offset + copied ..]` -> `[copied ..]`) is strictly non-overlapping
+/// whenever `offset > 0` because the write cursor never overtakes the unread tail.
+fn restore_offset_in_place(
+    path: &Path,
+    offset: u64,
+    length: Option<u64>,
+    cancel_flag: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(), StegoError> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(StegoError::Cancelled);
+    }
+    let started = Instant::now();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| {
+            StegoError::Message(format!(
+                "无法以写入方式打开隐写源文件（可能只读或被占用）: {e}"
+            ))
+        })?;
+
+    let file_len = file
+        .metadata()
+        .map_err(|e| StegoError::Message(format!("无法读取源文件大小: {e}")))?
+        .len();
+    if offset >= file_len {
+        return Err(StegoError::Message("无效的隐写偏移位置".into()));
+    }
+    let max_avail = file_len - offset;
+    let payload_len = length.map_or(max_avail, |l| l.min(max_avail));
+    if payload_len == 0 {
+        return Err(StegoError::Message("无效的隐写载荷长度".into()));
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(StegoError::Cancelled);
+    }
+
+    // Once mutation starts, complete the shift & truncate so the file is not left half-written.
+    if offset > 0 {
+        let buf_size = (payload_len.min(4 * 1024 * 1024) as usize).max(4096);
+        let mut buf = vec![0u8; buf_size];
+        let mut copied = 0u64;
+        while copied < payload_len {
+            let want = ((payload_len - copied) as usize).min(buf.len());
+            file.seek(SeekFrom::Start(offset + copied))
+                .map_err(|e| StegoError::Message(format!("定位隐写偏移失败: {e}")))?;
+            file.read_exact(&mut buf[..want])
+                .map_err(|e| StegoError::Message(format!("读取隐写源文件失败: {e}")))?;
+            file.seek(SeekFrom::Start(copied))
+                .map_err(|e| StegoError::Message(format!("定位源文件写入位置失败: {e}")))?;
+            file.write_all(&buf[..want])
+                .map_err(|e| StegoError::Message(format!("原地写入隐写源文件失败: {e}")))?;
+            copied += want as u64;
+            on_progress(((copied.saturating_mul(100)) / payload_len).min(100) as u8);
+        }
+    }
+
+    if payload_len < file_len {
+        file.set_len(payload_len)
+            .map_err(|e| StegoError::Message(format!("截断隐写源文件尾部失败: {e}")))?;
+    }
+    file.flush()
+        .map_err(|e| StegoError::Message(format!("刷新隐写源文件失败: {e}")))?;
+    on_progress(100);
+
+    log_info!(
+        "polyglot",
+        "原地剥离载荷完成: path={}, offset={}, payload_len={}, orig_file_len={}, elapsed_ms={}",
+        path.display(),
+        offset,
+        payload_len,
+        file_len,
+        started.elapsed().as_millis()
+    );
+    Ok(())
 }
 
 fn detect_carrier_kind(header: &[u8], ext: &str) -> String {
@@ -436,6 +556,13 @@ mod tests {
             .restore_to(&src, &dst, &cancel, &mut |_| {})
             .expect("should carve clean zip");
         assert_eq!(fs::read(&dst).unwrap(), zip_payload);
+
+        // In-place restoration on the same polyglot file strips both prefix and trailing padding
+        restorer
+            .restore_in_place(&src, &cancel, &mut |_| {})
+            .expect("OffsetRestorer should support in-place")
+            .expect("in-place carve should succeed");
+        assert_eq!(fs::read(&src).unwrap(), zip_payload);
 
         let _ = fs::remove_dir_all(&dir);
     }

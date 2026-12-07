@@ -1,10 +1,12 @@
 use super::{ProbeContext, ProbeCost, StegoCodec, StegoError, StegoMatch, StegoRestorer};
 use crate::detector::{self, ArchiveFormat, ByteSource, format_bytes};
+use crate::logger::{log_debug, log_info, log_warn};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Maximum number of stacked Apate disguise layers peeled during O(1) probing.
 const MAX_APATE_LAYERS: usize = 16;
@@ -209,6 +211,15 @@ impl StegoCodec for ApateCodec {
                 ctx.is_split,
             ) {
                 let mask_lens: Vec<u64> = layers.iter().map(|v| v.mask_len).collect();
+                log_debug!(
+                    "apate",
+                    "命中 Apate 隐写: path={}, fmt={:?}, layers={}, mask_lens={:?}, is_split={}",
+                    ctx.path.display(),
+                    fmt,
+                    mask_lens.len(),
+                    mask_lens,
+                    ctx.is_split
+                );
                 return Some(StegoMatch {
                     format: fmt,
                     is_split: ctx.is_split,
@@ -339,6 +350,7 @@ pub fn restore_apate_layers_to_path(
         return Err(StegoError::Message("无效的 Apate 层级配置".into()));
     }
 
+    let started = Instant::now();
     let mut reader = File::open(src)
         .map_err(|e| StegoError::Message(format!("无法读取 Apate 源文件: {e}")))?;
     let file_len = reader
@@ -358,6 +370,7 @@ pub fn restore_apate_layers_to_path(
     let orig_len = cur_len;
     let mut writer = File::create(dst)
         .map_err(|e| StegoError::Message(format!("无法创建 Apate 还原临时文件: {e}")))?;
+    let _ = writer.set_len(orig_len);
 
     let buf_size = (orig_len.min(4 * 1024 * 1024) as usize).max(4096);
     let mut buf = vec![0u8; buf_size];
@@ -365,6 +378,7 @@ pub fn restore_apate_layers_to_path(
 
     while offset < orig_len {
         if cancel_flag.load(Ordering::Relaxed) {
+            log_warn!("apate", "临时还原被取消: src={}", src.display());
             return Err(StegoError::Cancelled);
         }
         let chunk = ((orig_len - offset) as usize).min(buf.len());
@@ -381,6 +395,14 @@ pub fn restore_apate_layers_to_path(
         .flush()
         .map_err(|e| StegoError::Message(format!("刷新 Apate 还原文件失败: {e}")))?;
 
+    log_info!(
+        "apate",
+        "临时拷贝还原完成: src={}, layers={}, orig_len={}, elapsed_ms={}",
+        src.display(),
+        layers.len(),
+        orig_len,
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -404,6 +426,7 @@ pub fn restore_apate_layers_in_place(
         return Err(StegoError::Cancelled);
     }
 
+    let started = Instant::now();
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -478,6 +501,15 @@ pub fn restore_apate_layers_in_place(
         .map_err(|e| StegoError::Message(format!("刷新 Apate 源文件失败: {e}")))?;
     on_progress(100);
 
+    log_info!(
+        "apate",
+        "原地还原完成: path={}, layers={}, orig_len={}, rev_bytes={}, elapsed_ms={}",
+        path.display(),
+        layers.len(),
+        cur_len,
+        done_work,
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 

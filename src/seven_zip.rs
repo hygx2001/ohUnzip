@@ -1,3 +1,4 @@
+use crate::logger::{log_debug, log_info, log_warn};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -76,6 +77,12 @@ pub fn probe_seven_zip(candidate: &Path) -> Option<(PathBuf, String)> {
         .trim()
         .to_string();
 
+    log_debug!(
+        "7z",
+        "探测候选路径成功: {} -> {}",
+        resolved.display(),
+        short_version
+    );
     Some((resolved, short_version))
 }
 
@@ -84,14 +91,35 @@ pub fn detect_seven_zip(custom_path: &str) -> Option<SevenZipInfo> {
     let trimmed = custom_path.trim();
     if !trimmed.is_empty() {
         let p = PathBuf::from(trimmed);
-        return probe_seven_zip(&p).map(|(path, version)| SevenZipInfo {
+        let res = probe_seven_zip(&p).map(|(path, version)| SevenZipInfo {
             path,
             version,
             source: SevenZipSource::Custom,
         });
+        match &res {
+            Some(info) => log_info!(
+                "7z",
+                "使用自定义 7z 路径: {} ({})",
+                info.path.display(),
+                info.version
+            ),
+            None => log_warn!("7z", "自定义 7z 路径探测失败: {}", p.display()),
+        }
+        return res;
     }
 
-    auto_detect_seven_zip()
+    let res = auto_detect_seven_zip();
+    match &res {
+        Some(info) => log_info!(
+            "7z",
+            "自动检测到 7z: {} ({}, source={:?})",
+            info.path.display(),
+            info.version,
+            info.source
+        ),
+        None => log_warn!("7z", "未自动检测到可用的 7z 可执行文件"),
+    }
+    res
 }
 
 pub fn auto_detect_seven_zip() -> Option<SevenZipInfo> {
